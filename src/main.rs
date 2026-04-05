@@ -163,6 +163,8 @@ fn get_help_lines() -> Vec<&'static str> {
         "    Ctrl+C, Ctrl+Q, Ctrl+W",
         "",
         "  Navigation & Editing:",
+        "    Ctrl+U          Delete to start of line",
+        "    Ctrl+K          Delete to end of line",
         "    Ctrl+J          Join current line with next",
         "    Alt+Up          Move line up",
         "    Alt+Down        Move line down",
@@ -170,6 +172,10 @@ fn get_help_lines() -> Vec<&'static str> {
         "    Ctrl+Delete     Delete word right",
         "    Ctrl+Alt+U, Alt+<        Delete to start of buffer",
         "    Ctrl+Alt+K, Alt+>        Delete to end of buffer",
+        "",
+        "  Undo/Redo:",
+        "    Alt+U           Undo",
+        "    Ctrl+R          Redo",
         "",
         "  Search:",
         "    Ctrl+F          Open search / Next match",
@@ -567,6 +573,38 @@ impl<'a> App<'a> {
             } => {
                 self.show_help = true;
                 self.help_scroll = 0;
+            }
+            // Undo: Alt+U
+            KeyEvent {
+                code: KeyCode::Char('u'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            } => {
+                self.textarea.undo();
+            }
+            // Redo: Ctrl+R
+            KeyEvent {
+                code: KeyCode::Char('r'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.textarea.redo();
+            }
+            // Delete to start of line: Ctrl+U
+            KeyEvent {
+                code: KeyCode::Char('u'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.textarea.delete_line_by_head();
+            }
+            // Delete to end of line: Ctrl+K
+            KeyEvent {
+                code: KeyCode::Char('k'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.textarea.delete_line_by_end();
             }
             // Move line up: Alt+Up
             KeyEvent {
