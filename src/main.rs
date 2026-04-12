@@ -906,6 +906,449 @@ impl<'a> App<'a> {
             _ => {}
         }
     }
+
+    fn ensure_line_has_column(&mut self, row: usize, col: usize) {
+        let lines = self.textarea.lines();
+        if row < lines.len() {
+            let line_len = lines[row].len();
+            if col > line_len {
+                // Need to pad this line with spaces
+                let padding = " ".repeat(col - line_len);
+                // Save current cursor position
+                let (orig_row, orig_col) = self.textarea.cursor();
+
+                // Move to end of the target line
+                self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+                self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+                for _ in 0..row {
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+                }
+                self.textarea.move_cursor(tui_textarea::CursorMove::End);
+
+                // Insert padding
+                self.textarea.insert_str(&padding);
+
+                // Restore cursor position
+                self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+                self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+                for _ in 0..orig_row {
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+                }
+                for _ in 0..orig_col {
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+                }
+            }
+        }
+    }
+
+    fn ensure_line_exists(&mut self, row: usize) {
+        let lines_count = self.textarea.lines().len();
+        if row >= lines_count {
+            // Save current cursor position
+            let (orig_row, orig_col) = self.textarea.cursor();
+
+            // Move to end of document
+            self.textarea.move_cursor(tui_textarea::CursorMove::Bottom);
+            self.textarea.move_cursor(tui_textarea::CursorMove::End);
+
+            // Add new lines as needed
+            for _ in lines_count..=row {
+                self.textarea.insert_newline();
+            }
+
+            // Restore cursor position
+            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            for _ in 0..orig_row {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+            }
+            for _ in 0..orig_col {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+            }
+        }
+    }
+
+    fn add_cursor_above(&mut self) {
+        let (current_row, current_col) = self.textarea.cursor();
+
+        if current_row == 0 {
+            return; // Can't add cursor above first line
+        }
+
+        if !self.multi_cursor.active {
+            self.multi_cursor.active = true;
+            self.multi_cursor.entry_direction = Some(MultiCursorDirection::Up);
+            self.multi_cursor.original_row = current_row;
+            self.multi_cursor.extra_cursors.clear();
+        }
+
+        let new_row = current_row - 1;
+
+        // Ensure the line has enough columns (pad with spaces if needed)
+        self.ensure_line_has_column(new_row, current_col);
+
+        // Add current position to extra cursors
+        self.multi_cursor.extra_cursors.push((current_row, current_col));
+
+        // Move primary cursor up
+        self.textarea.move_cursor(tui_textarea::CursorMove::Up);
+
+        // Ensure we're at the right column
+        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+        for _ in 0..current_col {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        }
+    }
+
+    fn add_cursor_below(&mut self) {
+        let (current_row, current_col) = self.textarea.cursor();
+        let lines_count = self.textarea.lines().len();
+
+        if !self.multi_cursor.active {
+            self.multi_cursor.active = true;
+            self.multi_cursor.entry_direction = Some(MultiCursorDirection::Down);
+            self.multi_cursor.original_row = current_row;
+            self.multi_cursor.extra_cursors.clear();
+        }
+
+        let new_row = current_row + 1;
+
+        // Ensure the line exists
+        if new_row >= lines_count {
+            self.ensure_line_exists(new_row);
+        }
+
+        // Ensure the line has enough columns (pad with spaces if needed)
+        self.ensure_line_has_column(new_row, current_col);
+
+        // Add current position to extra cursors
+        self.multi_cursor.extra_cursors.push((current_row, current_col));
+
+        // Move primary cursor down
+        self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+
+        // Ensure we're at the right column
+        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+        for _ in 0..current_col {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        }
+    }
+
+    fn exit_multi_cursor_mode(&mut self) {
+        if !self.multi_cursor.active {
+            return;
+        }
+
+        // Determine which row to keep the cursor on
+        let (current_row, _current_col) = self.textarea.cursor();
+        let mut all_rows: Vec<usize> = self.multi_cursor.extra_cursors.iter().map(|(r, _)| *r).collect();
+        all_rows.push(current_row);
+        all_rows.sort();
+
+        let target_row = match self.multi_cursor.entry_direction {
+            Some(MultiCursorDirection::Down) => *all_rows.first().unwrap_or(&current_row),
+            Some(MultiCursorDirection::Up) => *all_rows.last().unwrap_or(&current_row),
+            None => current_row,
+        };
+
+        // Get the column for the target row
+        let target_col = if target_row == current_row {
+            self.textarea.cursor().1
+        } else {
+            self.multi_cursor.extra_cursors
+                .iter()
+                .find(|(r, _)| *r == target_row)
+                .map(|(_, c)| *c)
+                .unwrap_or(0)
+        };
+
+        // Move cursor to target position
+        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+        for _ in 0..target_row {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+        }
+        for _ in 0..target_col {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        }
+
+        // Clear multi-cursor state
+        self.multi_cursor.active = false;
+        self.multi_cursor.extra_cursors.clear();
+        self.multi_cursor.entry_direction = None;
+    }
+
+    fn multi_cursor_move(&mut self, direction: tui_textarea::CursorMove) {
+        let (primary_row, primary_col) = self.textarea.cursor();
+
+        // Calculate new positions for all cursors
+        let mut new_extra_cursors: Vec<(usize, usize)> = Vec::new();
+
+        for (row, col) in &self.multi_cursor.extra_cursors {
+            let (new_row, new_col) = match direction {
+                tui_textarea::CursorMove::Forward => (*row, col + 1),
+                tui_textarea::CursorMove::Back => (*row, col.saturating_sub(1)),
+                tui_textarea::CursorMove::Up => (row.saturating_sub(1), *col),
+                tui_textarea::CursorMove::Down => (row + 1, *col),
+                tui_textarea::CursorMove::Head => (*row, 0),
+                tui_textarea::CursorMove::End => {
+                    let line_len = self.textarea.lines().get(*row).map(|l: &String| l.len()).unwrap_or(0);
+                    (*row, line_len)
+                }
+                _ => (*row, *col),
+            };
+            new_extra_cursors.push((new_row, new_col));
+        }
+
+        // Move primary cursor
+        self.textarea.move_cursor(direction);
+        let (new_primary_row, new_primary_col) = self.textarea.cursor();
+
+        // Handle special cases for forward movement (padding/new lines)
+        match direction {
+            tui_textarea::CursorMove::Forward => {
+                // Ensure all lines have enough columns
+                for (row, col) in &new_extra_cursors {
+                    self.ensure_line_has_column(*row, *col);
+                }
+                // Also ensure primary cursor line has enough columns
+                let primary_line_len = self.textarea.lines().get(new_primary_row).map(|l: &String| l.len()).unwrap_or(0);
+                if new_primary_col > primary_line_len {
+                    self.ensure_line_has_column(new_primary_row, new_primary_col);
+                }
+            }
+            tui_textarea::CursorMove::Down => {
+                // Ensure all lines exist and have enough columns
+                for (row, col) in &new_extra_cursors {
+                    self.ensure_line_exists(*row);
+                    self.ensure_line_has_column(*row, *col);
+                }
+                let lines_count = self.textarea.lines().len();
+                if new_primary_row >= lines_count {
+                    self.ensure_line_exists(new_primary_row);
+                }
+            }
+            _ => {}
+        }
+
+        self.multi_cursor.extra_cursors = new_extra_cursors;
+    }
+
+    fn multi_cursor_insert_char(&mut self, c: char) {
+        // Get all cursor positions sorted by row (descending) to avoid position shifts
+        let (primary_row, primary_col) = self.textarea.cursor();
+        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
+        all_cursors.push((primary_row, primary_col));
+        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); // Sort descending
+
+        // Insert at each position (from bottom to top to avoid position shifts)
+        for (row, col) in &all_cursors {
+            // Move to position
+            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            for _ in 0..*row {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+            }
+            for _ in 0..*col {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+            }
+
+            // Insert character
+            self.textarea.insert_char(c);
+        }
+
+        // Update cursor positions (all columns increase by 1)
+        for cursor in &mut self.multi_cursor.extra_cursors {
+            cursor.1 += 1;
+        }
+
+        // Move primary cursor to its new position
+        let new_primary_col = primary_col + 1;
+        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+        for _ in 0..primary_row {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+        }
+        for _ in 0..new_primary_col {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        }
+    }
+
+    fn multi_cursor_delete_char(&mut self) {
+        // Get all cursor positions sorted by row (descending)
+        let (primary_row, primary_col) = self.textarea.cursor();
+        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
+        all_cursors.push((primary_row, primary_col));
+        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+
+        // Delete at each position (from bottom to top)
+        for (row, col) in &all_cursors {
+            if *col == 0 {
+                continue; // Can't delete before start of line in multi-cursor mode
+            }
+
+            // Move to position
+            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+            for _ in 0..*row {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+            }
+            for _ in 0..*col {
+                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+            }
+
+            // Delete character
+            self.textarea.delete_char();
+        }
+
+        // Update cursor positions (all columns decrease by 1, but not below 0)
+        for cursor in &mut self.multi_cursor.extra_cursors {
+            if cursor.1 > 0 {
+                cursor.1 -= 1;
+            }
+        }
+
+        // Move primary cursor to its new position
+        let new_primary_col = primary_col.saturating_sub(1);
+        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
+        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
+        for _ in 0..primary_row {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+        }
+        for _ in 0..new_primary_col {
+            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        }
+    }
+
+    fn handle_multi_cursor_key_event(&mut self, key: KeyEvent) {
+        match key {
+            // Exit multi-cursor mode
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.exit_multi_cursor_mode();
+            }
+            // Add cursor above: Alt+Shift+Up
+            KeyEvent {
+                code: KeyCode::Up,
+                modifiers,
+                ..
+            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+                self.add_cursor_above();
+            }
+            // Add cursor below: Alt+Shift+Down
+            KeyEvent {
+                code: KeyCode::Down,
+                modifiers,
+                ..
+            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+                self.add_cursor_below();
+            }
+            // Cursor movements
+            KeyEvent {
+                code: KeyCode::Left,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::Back);
+            }
+            KeyEvent {
+                code: KeyCode::Right,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::Forward);
+            }
+            KeyEvent {
+                code: KeyCode::Up,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::Up);
+            }
+            KeyEvent {
+                code: KeyCode::Down,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::Down);
+            }
+            KeyEvent {
+                code: KeyCode::Home,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::Head);
+            }
+            KeyEvent {
+                code: KeyCode::End,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_move(tui_textarea::CursorMove::End);
+            }
+            // Backspace
+            KeyEvent {
+                code: KeyCode::Backspace,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_delete_char();
+            }
+            // Character input
+            KeyEvent {
+                code: KeyCode::Char(c),
+                modifiers,
+                ..
+            } if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) => {
+                self.multi_cursor_insert_char(c);
+            }
+            // Exit with output shortcuts should still work
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::ALT,
+                ..
+            } => {
+                self.should_exit = true;
+                self.exit_with_output = true;
+            }
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.should_exit = true;
+                self.exit_with_output = true;
+            }
+            KeyEvent {
+                code: KeyCode::Char('d'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.should_exit = true;
+                self.exit_with_output = true;
+            }
+            KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.should_exit = true;
+                self.exit_with_output = false;
+            }
+            KeyEvent {
+                code: KeyCode::Char('q'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => {
+                self.should_exit = true;
+                self.exit_with_output = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn get_clipboard_content() -> String {
@@ -1332,445 +1775,3 @@ fn render_help(f: &mut Frame, app: &mut App) {
 
     f.render_widget(help_paragraph, help_area);
 }
-    fn ensure_line_has_column(&mut self, row: usize, col: usize) {
-        let lines = self.textarea.lines();
-        if row < lines.len() {
-            let line_len = lines[row].len();
-            if col > line_len {
-                // Need to pad this line with spaces
-                let padding = " ".repeat(col - line_len);
-                // Save current cursor position
-                let (orig_row, orig_col) = self.textarea.cursor();
-
-                // Move to end of the target line
-                self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-                self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-                for _ in 0..row {
-                    self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-                }
-                self.textarea.move_cursor(tui_textarea::CursorMove::End);
-
-                // Insert padding
-                self.textarea.insert_str(&padding);
-
-                // Restore cursor position
-                self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-                self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-                for _ in 0..orig_row {
-                    self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-                }
-                for _ in 0..orig_col {
-                    self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-                }
-            }
-        }
-    }
-
-    fn ensure_line_exists(&mut self, row: usize) {
-        let lines_count = self.textarea.lines().len();
-        if row >= lines_count {
-            // Save current cursor position
-            let (orig_row, orig_col) = self.textarea.cursor();
-
-            // Move to end of document
-            self.textarea.move_cursor(tui_textarea::CursorMove::Bottom);
-            self.textarea.move_cursor(tui_textarea::CursorMove::End);
-
-            // Add new lines as needed
-            for _ in lines_count..=row {
-                self.textarea.insert_newline();
-            }
-
-            // Restore cursor position
-            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-            for _ in 0..orig_row {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-            }
-            for _ in 0..orig_col {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-            }
-        }
-    }
-
-    fn add_cursor_above(&mut self) {
-        let (current_row, current_col) = self.textarea.cursor();
-
-        if current_row == 0 {
-            return; // Can't add cursor above first line
-        }
-
-        if !self.multi_cursor.active {
-            self.multi_cursor.active = true;
-            self.multi_cursor.entry_direction = Some(MultiCursorDirection::Up);
-            self.multi_cursor.original_row = current_row;
-            self.multi_cursor.extra_cursors.clear();
-        }
-
-        let new_row = current_row - 1;
-
-        // Ensure the line has enough columns (pad with spaces if needed)
-        self.ensure_line_has_column(new_row, current_col);
-
-        // Add current position to extra cursors
-        self.multi_cursor.extra_cursors.push((current_row, current_col));
-
-        // Move primary cursor up
-        self.textarea.move_cursor(tui_textarea::CursorMove::Up);
-
-        // Ensure we're at the right column
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..current_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
-    }
-
-    fn add_cursor_below(&mut self) {
-        let (current_row, current_col) = self.textarea.cursor();
-        let lines_count = self.textarea.lines().len();
-
-        if !self.multi_cursor.active {
-            self.multi_cursor.active = true;
-            self.multi_cursor.entry_direction = Some(MultiCursorDirection::Down);
-            self.multi_cursor.original_row = current_row;
-            self.multi_cursor.extra_cursors.clear();
-        }
-
-        let new_row = current_row + 1;
-
-        // Ensure the line exists
-        if new_row >= lines_count {
-            self.ensure_line_exists(new_row);
-        }
-
-        // Ensure the line has enough columns (pad with spaces if needed)
-        self.ensure_line_has_column(new_row, current_col);
-
-        // Add current position to extra cursors
-        self.multi_cursor.extra_cursors.push((current_row, current_col));
-
-        // Move primary cursor down
-        self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-
-        // Ensure we're at the right column
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..current_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
-    }
-
-    fn exit_multi_cursor_mode(&mut self) {
-        if !self.multi_cursor.active {
-            return;
-        }
-
-        // Determine which row to keep the cursor on
-        let (current_row, _current_col) = self.textarea.cursor();
-        let mut all_rows: Vec<usize> = self.multi_cursor.extra_cursors.iter().map(|(r, _)| *r).collect();
-        all_rows.push(current_row);
-        all_rows.sort();
-
-        let target_row = match self.multi_cursor.entry_direction {
-            Some(MultiCursorDirection::Down) => *all_rows.first().unwrap_or(&current_row),
-            Some(MultiCursorDirection::Up) => *all_rows.last().unwrap_or(&current_row),
-            None => current_row,
-        };
-
-        // Get the column for the target row
-        let target_col = if target_row == current_row {
-            self.textarea.cursor().1
-        } else {
-            self.multi_cursor.extra_cursors
-                .iter()
-                .find(|(r, _)| *r == target_row)
-                .map(|(_, c)| *c)
-                .unwrap_or(0)
-        };
-
-        // Move cursor to target position
-        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..target_row {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-        }
-        for _ in 0..target_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
-
-        // Clear multi-cursor state
-        self.multi_cursor.active = false;
-        self.multi_cursor.extra_cursors.clear();
-        self.multi_cursor.entry_direction = None;
-    }
-
-    fn multi_cursor_move(&mut self, direction: tui_textarea::CursorMove) {
-        let (primary_row, primary_col) = self.textarea.cursor();
-
-        // Calculate new positions for all cursors
-        let mut new_extra_cursors: Vec<(usize, usize)> = Vec::new();
-
-        for (row, col) in &self.multi_cursor.extra_cursors {
-            let (new_row, new_col) = match direction {
-                tui_textarea::CursorMove::Forward => (*row, col + 1),
-                tui_textarea::CursorMove::Back => (*row, col.saturating_sub(1)),
-                tui_textarea::CursorMove::Up => (row.saturating_sub(1), *col),
-                tui_textarea::CursorMove::Down => (row + 1, *col),
-                tui_textarea::CursorMove::Head => (*row, 0),
-                tui_textarea::CursorMove::End => {
-                    let line_len = self.textarea.lines().get(*row).map(|l| l.len()).unwrap_or(0);
-                    (*row, line_len)
-                }
-                _ => (*row, *col),
-            };
-            new_extra_cursors.push((new_row, new_col));
-        }
-
-        // Move primary cursor
-        self.textarea.move_cursor(direction);
-        let (new_primary_row, new_primary_col) = self.textarea.cursor();
-
-        // Handle special cases for forward movement (padding/new lines)
-        match direction {
-            tui_textarea::CursorMove::Forward => {
-                // Ensure all lines have enough columns
-                for (row, col) in &new_extra_cursors {
-                    self.ensure_line_has_column(*row, *col);
-                }
-                // Also ensure primary cursor line has enough columns
-                let primary_line_len = self.textarea.lines().get(new_primary_row).map(|l| l.len()).unwrap_or(0);
-                if new_primary_col > primary_line_len {
-                    self.ensure_line_has_column(new_primary_row, new_primary_col);
-                }
-            }
-            tui_textarea::CursorMove::Down => {
-                // Ensure all lines exist and have enough columns
-                for (row, col) in &new_extra_cursors {
-                    self.ensure_line_exists(*row);
-                    self.ensure_line_has_column(*row, *col);
-                }
-                let lines_count = self.textarea.lines().len();
-                if new_primary_row >= lines_count {
-                    self.ensure_line_exists(new_primary_row);
-                }
-            }
-            _ => {}
-        }
-
-        self.multi_cursor.extra_cursors = new_extra_cursors;
-    }
-
-    fn multi_cursor_insert_char(&mut self, c: char) {
-        // Get all cursor positions sorted by row (descending) to avoid position shifts
-        let (primary_row, primary_col) = self.textarea.cursor();
-        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
-        all_cursors.push((primary_row, primary_col));
-        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); // Sort descending
-
-        // Insert at each position (from bottom to top to avoid position shifts)
-        for (row, col) in &all_cursors {
-            // Move to position
-            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-            for _ in 0..*row {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-            }
-            for _ in 0..*col {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-            }
-
-            // Insert character
-            self.textarea.insert_char(c);
-        }
-
-        // Update cursor positions (all columns increase by 1)
-        for cursor in &mut self.multi_cursor.extra_cursors {
-            cursor.1 += 1;
-        }
-
-        // Move primary cursor to its new position
-        let new_primary_col = primary_col + 1;
-        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..primary_row {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-        }
-        for _ in 0..new_primary_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
-    }
-
-    fn multi_cursor_delete_char(&mut self) {
-        // Get all cursor positions sorted by row (descending)
-        let (primary_row, primary_col) = self.textarea.cursor();
-        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
-        all_cursors.push((primary_row, primary_col));
-        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-
-        // Delete at each position (from bottom to top)
-        for (row, col) in &all_cursors {
-            if *col == 0 {
-                continue; // Can't delete before start of line in multi-cursor mode
-            }
-
-            // Move to position
-            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-            for _ in 0..*row {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-            }
-            for _ in 0..*col {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-            }
-
-            // Delete character
-            self.textarea.delete_char();
-        }
-
-        // Update cursor positions (all columns decrease by 1, but not below 0)
-        for cursor in &mut self.multi_cursor.extra_cursors {
-            if cursor.1 > 0 {
-                cursor.1 -= 1;
-            }
-        }
-
-        // Move primary cursor to its new position
-        let new_primary_col = primary_col.saturating_sub(1);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..primary_row {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-        }
-        for _ in 0..new_primary_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
-    }
-
-    fn handle_multi_cursor_key_event(&mut self, key: KeyEvent) {
-        match key {
-            // Exit multi-cursor mode
-            KeyEvent {
-                code: KeyCode::Esc,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.exit_multi_cursor_mode();
-            }
-            // Add cursor above: Alt+Shift+Up
-            KeyEvent {
-                code: KeyCode::Up,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
-                self.add_cursor_above();
-            }
-            // Add cursor below: Alt+Shift+Down
-            KeyEvent {
-                code: KeyCode::Down,
-                modifiers,
-                ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
-                self.add_cursor_below();
-            }
-            // Cursor movements
-            KeyEvent {
-                code: KeyCode::Left,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::Back);
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::Forward);
-            }
-            KeyEvent {
-                code: KeyCode::Up,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::Up);
-            }
-            KeyEvent {
-                code: KeyCode::Down,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::Down);
-            }
-            KeyEvent {
-                code: KeyCode::Home,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::Head);
-            }
-            KeyEvent {
-                code: KeyCode::End,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_move(tui_textarea::CursorMove::End);
-            }
-            // Backspace
-            KeyEvent {
-                code: KeyCode::Backspace,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.multi_cursor_delete_char();
-            }
-            // Character input
-            KeyEvent {
-                code: KeyCode::Char(c),
-                modifiers,
-                ..
-            } if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) => {
-                self.multi_cursor_insert_char(c);
-            }
-            // Exit with output shortcuts should still work
-            KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::ALT,
-                ..
-            } => {
-                self.should_exit = true;
-                self.exit_with_output = true;
-            }
-            KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                self.should_exit = true;
-                self.exit_with_output = true;
-            }
-            KeyEvent {
-                code: KeyCode::Char('d'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                self.should_exit = true;
-                self.exit_with_output = true;
-            }
-            KeyEvent {
-                code: KeyCode::Char('c'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                self.should_exit = true;
-                self.exit_with_output = false;
-            }
-            KeyEvent {
-                code: KeyCode::Char('q'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
-                self.should_exit = true;
-                self.exit_with_output = false;
-            }
-            _ => {}
-        }
-    }
