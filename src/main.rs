@@ -107,14 +107,6 @@ impl MultiCursorState {
             original_row: 0,
         }
     }
-
-    fn all_cursor_rows(&self, primary_row: usize) -> Vec<usize> {
-        let mut rows: Vec<usize> = self.extra_cursors.iter().map(|(r, _)| *r).collect();
-        rows.push(primary_row);
-        rows.sort();
-        rows.dedup();
-        rows
-    }
 }
 
 impl SearchState {
@@ -593,7 +585,9 @@ impl<'a> App<'a> {
                 code: KeyCode::Up,
                 modifiers,
                 ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+            } if modifiers.contains(KeyModifiers::ALT)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.add_cursor_above();
             }
             // Add cursor below: Alt+Shift+Down
@@ -601,7 +595,9 @@ impl<'a> App<'a> {
                 code: KeyCode::Down,
                 modifiers,
                 ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+            } if modifiers.contains(KeyModifiers::ALT)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.add_cursor_below();
             }
             // Search: Ctrl+F
@@ -988,7 +984,9 @@ impl<'a> App<'a> {
         self.ensure_line_has_column(new_row, current_col);
 
         // Add current position to extra cursors
-        self.multi_cursor.extra_cursors.push((current_row, current_col));
+        self.multi_cursor
+            .extra_cursors
+            .push((current_row, current_col));
 
         // Move primary cursor up
         self.textarea.move_cursor(tui_textarea::CursorMove::Up);
@@ -1022,7 +1020,9 @@ impl<'a> App<'a> {
         self.ensure_line_has_column(new_row, current_col);
 
         // Add current position to extra cursors
-        self.multi_cursor.extra_cursors.push((current_row, current_col));
+        self.multi_cursor
+            .extra_cursors
+            .push((current_row, current_col));
 
         // Move primary cursor down
         self.textarea.move_cursor(tui_textarea::CursorMove::Down);
@@ -1041,7 +1041,12 @@ impl<'a> App<'a> {
 
         // Determine which row to keep the cursor on
         let (current_row, _current_col) = self.textarea.cursor();
-        let mut all_rows: Vec<usize> = self.multi_cursor.extra_cursors.iter().map(|(r, _)| *r).collect();
+        let mut all_rows: Vec<usize> = self
+            .multi_cursor
+            .extra_cursors
+            .iter()
+            .map(|(r, _)| *r)
+            .collect();
         all_rows.push(current_row);
         all_rows.sort();
 
@@ -1055,7 +1060,8 @@ impl<'a> App<'a> {
         let target_col = if target_row == current_row {
             self.textarea.cursor().1
         } else {
-            self.multi_cursor.extra_cursors
+            self.multi_cursor
+                .extra_cursors
                 .iter()
                 .find(|(r, _)| *r == target_row)
                 .map(|(_, c)| *c)
@@ -1079,8 +1085,6 @@ impl<'a> App<'a> {
     }
 
     fn multi_cursor_move(&mut self, direction: tui_textarea::CursorMove) {
-        let (primary_row, primary_col) = self.textarea.cursor();
-
         // Calculate new positions for all cursors
         let mut new_extra_cursors: Vec<(usize, usize)> = Vec::new();
 
@@ -1092,7 +1096,12 @@ impl<'a> App<'a> {
                 tui_textarea::CursorMove::Down => (row + 1, *col),
                 tui_textarea::CursorMove::Head => (*row, 0),
                 tui_textarea::CursorMove::End => {
-                    let line_len = self.textarea.lines().get(*row).map(|l: &String| l.len()).unwrap_or(0);
+                    let line_len = self
+                        .textarea
+                        .lines()
+                        .get(*row)
+                        .map(|l: &String| l.len())
+                        .unwrap_or(0);
                     (*row, line_len)
                 }
                 _ => (*row, *col),
@@ -1112,7 +1121,12 @@ impl<'a> App<'a> {
                     self.ensure_line_has_column(*row, *col);
                 }
                 // Also ensure primary cursor line has enough columns
-                let primary_line_len = self.textarea.lines().get(new_primary_row).map(|l: &String| l.len()).unwrap_or(0);
+                let primary_line_len = self
+                    .textarea
+                    .lines()
+                    .get(new_primary_row)
+                    .map(|l: &String| l.len())
+                    .unwrap_or(0);
                 if new_primary_col > primary_line_len {
                     self.ensure_line_has_column(new_primary_row, new_primary_col);
                 }
@@ -1235,7 +1249,9 @@ impl<'a> App<'a> {
                 code: KeyCode::Up,
                 modifiers,
                 ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+            } if modifiers.contains(KeyModifiers::ALT)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.add_cursor_above();
             }
             // Add cursor below: Alt+Shift+Down
@@ -1243,7 +1259,9 @@ impl<'a> App<'a> {
                 code: KeyCode::Down,
                 modifiers,
                 ..
-            } if modifiers.contains(KeyModifiers::ALT) && modifiers.contains(KeyModifiers::SHIFT) => {
+            } if modifiers.contains(KeyModifiers::ALT)
+                && modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 self.add_cursor_below();
             }
             // Cursor movements
@@ -1302,7 +1320,9 @@ impl<'a> App<'a> {
                 code: KeyCode::Char(c),
                 modifiers,
                 ..
-            } if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) => {
+            } if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.multi_cursor_insert_char(c);
             }
             // Exit with output shortcuts should still work
@@ -1440,9 +1460,8 @@ fn main() -> io::Result<()> {
             } else {
                 &content
             };
-            set_clipboard_content(output).map_err(|e| {
-                io::Error::new(io::ErrorKind::Other, format!("Clipboard error: {}", e))
-            })?;
+            set_clipboard_content(output)
+                .map_err(|e| io::Error::other(format!("Clipboard error: {}", e)))?;
         } else {
             if args.single_line {
                 // In single-line mode, don't add trailing newline
@@ -1516,8 +1535,8 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     } else {
         "Alt+Enter: Exit and Pipe Output | Esc: Menu | Ctrl+F: Search | Ctrl+H: Help".to_string()
     };
-    let status =
-        Paragraph::new(instructions.as_str()).style(Style::default().fg(Color::White).bg(Color::DarkGray));
+    let status = Paragraph::new(instructions.as_str())
+        .style(Style::default().fg(Color::White).bg(Color::DarkGray));
     f.render_widget(status, area);
 }
 
@@ -1727,18 +1746,11 @@ fn render_help(f: &mut Frame, app: &mut App) {
     // Build footer line
     let footer = if needs_scroll {
         let position = if max_scroll > 0 {
-            format!(
-                " [{}/{}] ",
-                app.help_scroll + 1,
-                max_scroll + 1
-            )
+            format!(" [{}/{}] ", app.help_scroll + 1, max_scroll + 1)
         } else {
             String::new()
         };
-        format!(
-            "  ↑/↓/PgUp/PgDn: Scroll | q/Esc: Close{}",
-            position
-        )
+        format!("  ↑/↓/PgUp/PgDn: Scroll | q/Esc: Close{}", position)
     } else {
         "  Press q or Esc to close".to_string()
     };
