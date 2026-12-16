@@ -34,3 +34,42 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` backlog
 - [ ] Filter lines, confine to selection if there is one, otherwise the whole document
 - [ ] Sort lines, confine to selection if there is one, otherwise the whole document
 - [ ] Deduplicate lines, confine to selection if there is one, otherwise the whole document
+
+## Suggested: minimal completeness (Unix CLI standard)
+
+Prioritized suggestions to bring the app up to a standard Unix CLI baseline.
+Mark items `[x]` as they are implemented.
+
+### A. Unix-plumbing correctness (highest priority)
+
+- [ ] **Broken-pipe handling** — `pipe-edit | head` should not panic when stdout
+      closes early; catch `io::ErrorKind::BrokenPipe` and exit quietly.
+- [ ] **Graceful errors instead of panics** — `get_clipboard_content()` currently
+      `.unwrap()`s (see TODO note in `src/main.rs`); report a friendly message to
+      *stderr* and exit non-zero when no clipboard/compositor is available.
+- [ ] **Proper exit-code plumbing** — replace `std::process::exit(1)` mid-`main`
+      with returning `std::process::ExitCode`; document exit codes in `--help`
+      (`0` success, `1` abort/failure, `2` usage).
+- [ ] **Terminal restore on external signals** — restore raw mode + alternate
+      screen when `SIGINT`/`SIGTERM` arrive from outside (not via `Ctrl+C`);
+      wrap terminal setup in an RAII guard or use `signal-hook`/`ctrlc`.
+
+### B. Editor functionality (high value, moderate effort)
+
+- [ ] **Replace (single + all)** — largest functional gap; pairs with existing search.
+- [ ] **Case-insensitive search toggle** — e.g. `Alt+C` in search mode.
+- [ ] **Mouse support** — click to place cursor / select; also the natural path
+      to arbitrary cursors (see backlog).
+- [ ] **Line numbers toggle** and **read-only/view mode** (`--view`).
+
+### C. CLI completeness
+
+- [ ] **`doctor` subcommand** — verify clipboard backend prerequisites
+      (`wl-clipboard`, `xclip`, …), report actionable install steps, exit
+      non-zero when missing.
+- [ ] **Shell completions** — `pipe-edit completions zsh|bash|fish|nushell`
+      via `clap_complete`.
+- [ ] **`--output <file>`** — write the result to a file in addition to
+      stdout/clipboard.
+- [ ] **Preserve input newline semantics** — offer `--no-newline` or detect the
+      input's original ending instead of always appending `\n`.
