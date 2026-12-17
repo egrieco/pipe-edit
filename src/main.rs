@@ -98,11 +98,50 @@ enum MultiCursorDirection {
     Down,
 }
 
+/// A single cursor in multi-cursor mode, optionally carrying its own selection.
+///
+/// `pos` is the active end of the selection (where the cursor sits); `start`
+/// is the anchor. `None` means a plain cursor without a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorSelection {
+    /// Active end of the selection (also the cursor position).
+    pos: (usize, usize),
+    /// Selection anchor; `None` for a plain cursor.
+    start: Option<(usize, usize)>,
+}
+
+impl CursorSelection {
+    fn plain(row: usize, col: usize) -> Self {
+        Self {
+            pos: (row, col),
+            start: None,
+        }
+    }
+
+    fn selected(anchor: (usize, usize), pos: (usize, usize)) -> Self {
+        Self {
+            pos,
+            start: Some(anchor),
+        }
+    }
+
+    /// The normalized (start, end) of the selection, if any.
+    fn range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.start?;
+        Some(if anchor <= self.pos {
+            (anchor, self.pos)
+        } else {
+            (self.pos, anchor)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MultiCursorState {
     active: bool,
-    /// Additional cursor positions (row, col) - the primary cursor is in textarea
-    extra_cursors: Vec<(usize, usize)>,
+    /// Additional cursors (with optional selections) - the primary cursor
+    /// (and its selection) is held by the `TextArea` itself.
+    extra_cursors: Vec<CursorSelection>,
     /// Direction we entered multi-cursor mode (for determining which cursor to keep on exit)
     entry_direction: Option<MultiCursorDirection>,
     /// The original row when we started multi-cursor mode
@@ -118,6 +157,14 @@ impl MultiCursorState {
             original_row: 0,
         }
     }
+}
+
+/// The kind of edit applied to every cursor/selection in multi-cursor mode.
+#[derive(Debug, Clone, Copy)]
+enum MultiEditOp {
+    Insert(char),
+    DeleteBackward,
+    DeleteForward,
 }
 
 /// In-progress `Alt+Click` / `Alt+drag` gesture.
@@ -263,6 +310,30 @@ fn screen_to_buffer(
     Some((row.min(line_count.saturating_sub(1)), col))
 }
 
+/// Flat character offset (in bytes, matching `String::len`) of `(row, col)` in
+/// a line buffer, counting each newline as one byte.
+fn offset_of(lines: &[String], row: usize, col: usize) -> usize {
+    lines[..row.min(lines.len())]
+        .iter()
+        .map(|line| line.len() + 1)
+        .sum::<usize>()
+        + col
+}
+
+/// Inverse of [`offset_of`]: map a flat offset back to `(row, col)`, clamping
+/// to the end of the buffer.
+fn offset_to_pos(lines: &[String], mut off: usize) -> (usize, usize) {
+    for (row, line) in lines.iter().enumerate() {
+        if off <= line.len() {
+            return (row, off);
+        }
+        off -= line.len() + 1;
+    }
+    let last = lines.len().saturating_sub(1);
+    let col = lines.get(last).map(|line| line.len()).unwrap_or(0);
+    (last, col)
+}
+
 fn get_help_lines() -> Vec<&'static str> {
     vec![
         "",
@@ -303,7 +374,7 @@ fn get_help_lines() -> Vec<&'static str> {
         "  Mouse:",
         "    Left click      Place cursor; drag to select",
         "    Alt+Click       Add another cursor (multi-cursor)",
-        "    Alt+drag        Select from click point to release",
+        "    Alt+drag        Add a noncontiguous selection (typing/deleting affects all)",
         "",
         "  View:",
         "    Alt+N           Toggle line numbers",
@@ -485,6 +556,13 @@ impl<'a> App<'a> {
         self.scroll_top = (top_row, top_col);
     }
 
+    /// Move the primary cursor to `(row, col)` without dragging a selection.
+    fn jump_to(&mut self, row: usize, col: usize) {
+        self.textarea.cancel_selection();
+        self.textarea
+            .move_cursor(tui_textarea::CursorMove::Jump(row as u16, col as u16));
+    }
+
     /// Add an arbitrary cursor at `(row, col)` (bound to `Alt+Click`), entering
     /// multi-cursor mode if needed. No-op if the position already hosts a cursor.
     fn add_cursor_at(&mut self, row: usize, col: usize) {
@@ -495,7 +573,13 @@ impl<'a> App<'a> {
         let col = col.min(self.textarea.lines()[row].len());
 
         let primary = self.textarea.cursor();
-        if primary == (row, col) || self.multi_cursor.extra_cursors.contains(&(row, col)) {
+        if primary == (row, col)
+            || self
+                .multi_cursor
+                .extra_cursors
+                .iter()
+                .any(|c| c.pos == (row, col))
+        {
             return;
         }
 
@@ -506,7 +590,36 @@ impl<'a> App<'a> {
             self.multi_cursor.extra_cursors.clear();
         }
 
-        self.multi_cursor.extra_cursors.push((row, col));
+        self.multi_cursor
+            .extra_cursors
+            .push(CursorSelection::plain(row, col));
+    }
+
+    /// Add a noncontiguous selection from `anchor` to `active` as a new extra
+    /// cursor (the `Alt+drag` path), entering multi-cursor mode if needed.
+    fn add_selection_cursor(
+        &mut self,
+        anchor: (usize, usize),
+        active: (usize, usize),
+        original_primary_row: usize,
+    ) {
+        let line_count = self.textarea.lines().len();
+        if active.0 >= line_count {
+            return;
+        }
+        let active_col = active.1.min(self.textarea.lines()[active.0].len());
+        let active = (active.0, active_col);
+
+        if !self.multi_cursor.active {
+            self.multi_cursor.active = true;
+            self.multi_cursor.entry_direction = None;
+            self.multi_cursor.original_row = original_primary_row;
+            self.multi_cursor.extra_cursors.clear();
+        }
+
+        self.multi_cursor
+            .extra_cursors
+            .push(CursorSelection::selected(anchor, active));
     }
 
     /// Handle a crossterm mouse event. Only the editor and multi-cursor modes
@@ -515,8 +628,8 @@ impl<'a> App<'a> {
     /// Gestures:
     /// - Left click / drag: the cursor / select (exits multi-cursor mode).
     /// - `Alt+Click`: add an arbitrary cursor (multi-cursor mode).
-    /// - `Alt+drag`: select from the click point to the release point; the
-    ///   selection is committed on mouse up.
+    /// - `Alt+drag`: add a noncontiguous selection from the click point to the
+    ///   release point; typing/deleting then affects every selection.
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         if self.show_dialog || self.show_help || self.search.active {
             return;
@@ -597,19 +710,16 @@ impl<'a> App<'a> {
                 self.mouse_dragging = false;
                 if let Some(drag) = self.alt_drag.take() {
                     if drag.moved {
-                        // Alt+drag: the selection is already live on the primary
-                        // cursor; commit it and leave multi-cursor mode.
-                        self.multi_cursor.active = false;
-                        self.multi_cursor.extra_cursors.clear();
-                        self.multi_cursor.entry_direction = None;
+                        // Alt+drag: add the preview selection as a new
+                        // noncontiguous selection, then restore the primary
+                        // cursor to where it was before the gesture.
+                        let active = self.textarea.cursor();
+                        self.add_selection_cursor(drag.anchor, active, drag.original_primary.0);
+                        self.jump_to(drag.original_primary.0, drag.original_primary.1);
                     } else {
                         // Plain Alt+click: restore the primary cursor and add an
                         // arbitrary cursor at the press point.
-                        self.textarea.cancel_selection();
-                        self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
-                            drag.original_primary.0 as u16,
-                            drag.original_primary.1 as u16,
-                        ));
+                        self.jump_to(drag.original_primary.0, drag.original_primary.1);
                         self.add_cursor_at(drag.anchor.0, drag.anchor.1);
                     }
                 }
@@ -1281,7 +1391,7 @@ impl<'a> App<'a> {
         // Add current position to extra cursors
         self.multi_cursor
             .extra_cursors
-            .push((current_row, current_col));
+            .push(CursorSelection::plain(current_row, current_col));
 
         // Move primary cursor up
         self.textarea.move_cursor(tui_textarea::CursorMove::Up);
@@ -1317,7 +1427,7 @@ impl<'a> App<'a> {
         // Add current position to extra cursors
         self.multi_cursor
             .extra_cursors
-            .push((current_row, current_col));
+            .push(CursorSelection::plain(current_row, current_col));
 
         // Move primary cursor down
         self.textarea.move_cursor(tui_textarea::CursorMove::Down);
@@ -1340,7 +1450,7 @@ impl<'a> App<'a> {
             .multi_cursor
             .extra_cursors
             .iter()
-            .map(|(r, _)| *r)
+            .map(|c| c.pos.0)
             .collect();
         all_rows.push(current_row);
         all_rows.sort();
@@ -1358,8 +1468,8 @@ impl<'a> App<'a> {
             self.multi_cursor
                 .extra_cursors
                 .iter()
-                .find(|(r, _)| *r == target_row)
-                .map(|(_, c)| *c)
+                .find(|c| c.pos.0 == target_row)
+                .map(|c| c.pos.1)
                 .unwrap_or(0)
         };
 
@@ -1380,28 +1490,29 @@ impl<'a> App<'a> {
     }
 
     fn multi_cursor_move(&mut self, direction: tui_textarea::CursorMove) {
-        // Calculate new positions for all cursors
-        let mut new_extra_cursors: Vec<(usize, usize)> = Vec::new();
+        // Calculate new positions for all cursors. Moving clears any selections.
+        let mut new_extra_cursors: Vec<CursorSelection> = Vec::new();
 
-        for (row, col) in &self.multi_cursor.extra_cursors {
+        for cursor in &self.multi_cursor.extra_cursors {
+            let (row, col) = cursor.pos;
             let (new_row, new_col) = match direction {
-                tui_textarea::CursorMove::Forward => (*row, col + 1),
-                tui_textarea::CursorMove::Back => (*row, col.saturating_sub(1)),
-                tui_textarea::CursorMove::Up => (row.saturating_sub(1), *col),
-                tui_textarea::CursorMove::Down => (row + 1, *col),
-                tui_textarea::CursorMove::Head => (*row, 0),
+                tui_textarea::CursorMove::Forward => (row, col + 1),
+                tui_textarea::CursorMove::Back => (row, col.saturating_sub(1)),
+                tui_textarea::CursorMove::Up => (row.saturating_sub(1), col),
+                tui_textarea::CursorMove::Down => (row + 1, col),
+                tui_textarea::CursorMove::Head => (row, 0),
                 tui_textarea::CursorMove::End => {
                     let line_len = self
                         .textarea
                         .lines()
-                        .get(*row)
+                        .get(row)
                         .map(|l: &String| l.len())
                         .unwrap_or(0);
-                    (*row, line_len)
+                    (row, line_len)
                 }
-                _ => (*row, *col),
+                _ => (row, col),
             };
-            new_extra_cursors.push((new_row, new_col));
+            new_extra_cursors.push(CursorSelection::plain(new_row, new_col));
         }
 
         // Move primary cursor
@@ -1412,8 +1523,8 @@ impl<'a> App<'a> {
         match direction {
             tui_textarea::CursorMove::Forward => {
                 // Ensure all lines have enough columns
-                for (row, col) in &new_extra_cursors {
-                    self.ensure_line_has_column(*row, *col);
+                for cursor in &new_extra_cursors {
+                    self.ensure_line_has_column(cursor.pos.0, cursor.pos.1);
                 }
                 // Also ensure primary cursor line has enough columns
                 let primary_line_len = self
@@ -1428,9 +1539,9 @@ impl<'a> App<'a> {
             }
             tui_textarea::CursorMove::Down => {
                 // Ensure all lines exist and have enough columns
-                for (row, col) in &new_extra_cursors {
-                    self.ensure_line_exists(*row);
-                    self.ensure_line_has_column(*row, *col);
+                for cursor in &new_extra_cursors {
+                    self.ensure_line_exists(cursor.pos.0);
+                    self.ensure_line_has_column(cursor.pos.0, cursor.pos.1);
                 }
                 let lines_count = self.textarea.lines().len();
                 if new_primary_row >= lines_count {
@@ -1443,90 +1554,180 @@ impl<'a> App<'a> {
         self.multi_cursor.extra_cursors = new_extra_cursors;
     }
 
-    fn multi_cursor_insert_char(&mut self, c: char) {
-        // Get all cursor positions sorted by row (descending) to avoid position shifts
-        let (primary_row, primary_col) = self.textarea.cursor();
-        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
-        all_cursors.push((primary_row, primary_col));
-        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); // Sort descending
+    /// Apply an edit to every cursor and selection in multi-cursor mode.
+    ///
+    /// Each cursor/selection is edited independently from the bottom of the
+    /// buffer upward, so earlier edits never invalidate the coordinates of the
+    /// ones still to come. A selection is replaced by the typed text (or
+    /// deleted); a plain cursor inserts/deletes at its position. After the
+    /// edit, all selections are consumed — the cursors themselves remain.
+    fn multi_cursor_edit(&mut self, op: MultiEditOp) {
+        let lines = self.textarea.lines().to_vec();
+        let total = lines
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
 
-        // Insert at each position (from bottom to top to avoid position shifts)
-        for (row, col) in &all_cursors {
-            // Move to position
-            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-            for _ in 0..*row {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+        struct Entry {
+            extra_index: Option<usize>,
+            /// Normalized selection range (flat offsets); None for a plain cursor.
+            sel: Option<(usize, usize)>,
+            pos: (usize, usize),
+        }
+
+        let mut entries = Vec::new();
+        {
+            let primary = self.textarea.cursor();
+            let sel = self
+                .textarea
+                .selection_range()
+                .map(|(s, e)| (offset_of(&lines, s.0, s.1), offset_of(&lines, e.0, e.1)));
+            entries.push(Entry {
+                extra_index: None,
+                sel,
+                pos: primary,
+            });
+        }
+        for (i, cursor) in self.multi_cursor.extra_cursors.iter().enumerate() {
+            entries.push(Entry {
+                extra_index: Some(i),
+                sel: cursor
+                    .range()
+                    .map(|(s, e)| (offset_of(&lines, s.0, s.1), offset_of(&lines, e.0, e.1))),
+                pos: cursor.pos,
+            });
+        }
+
+        struct Op {
+            a: usize,
+            b: usize,
+            replacement: String,
+            base: usize,
+            apply: bool,
+        }
+
+        let mut ops = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let (a, b) = entry.sel.unwrap_or_else(|| {
+                let off = offset_of(&lines, entry.pos.0, entry.pos.1);
+                (off, off)
+            });
+
+            let (aa, bb, replacement, apply, is_insert) = match op {
+                MultiEditOp::Insert(c) => (a, b, c.to_string(), true, true),
+                MultiEditOp::DeleteBackward => {
+                    if entry.sel.is_some() {
+                        (a, b, String::new(), true, false)
+                    } else if a > 0 {
+                        (a - 1, a, String::new(), true, false)
+                    } else {
+                        (a, a, String::new(), false, false)
+                    }
+                }
+                MultiEditOp::DeleteForward => {
+                    if entry.sel.is_some() {
+                        (a, b, String::new(), true, false)
+                    } else if a < total {
+                        (a, a + 1, String::new(), true, false)
+                    } else {
+                        (a, a, String::new(), false, false)
+                    }
+                }
+            };
+            let base = if apply && is_insert {
+                aa + replacement.len()
+            } else {
+                aa
+            };
+            ops.push(Op {
+                a: aa,
+                b: bb,
+                replacement,
+                base,
+                apply,
+            });
+        }
+
+        let deltas: Vec<isize> = ops
+            .iter()
+            .map(|op| op.replacement.len() as isize - (op.b as isize - op.a as isize))
+            .collect();
+
+        // Apply operations bottom-up: each operation's original coordinates stay
+        // valid because already-applied edits sit below and never shift content
+        // above them.
+        let mut order: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].apply).collect();
+        order.sort_by(|&i, &j| ops[j].b.cmp(&ops[i].b).then(ops[j].a.cmp(&ops[i].a)));
+        for i in order {
+            let op = &ops[i];
+            let (ar, ac) = offset_to_pos(self.textarea.lines(), op.a);
+            let (br, bc) = offset_to_pos(self.textarea.lines(), op.b);
+            self.jump_to(ar, ac);
+            if op.b > op.a {
+                self.textarea.start_selection();
+                self.textarea
+                    .move_cursor(tui_textarea::CursorMove::Jump(br as u16, bc as u16));
+                self.textarea.cut();
             }
-            for _ in 0..*col {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+            if !op.replacement.is_empty() {
+                self.textarea.insert_str(&op.replacement);
             }
-
-            // Insert character
-            self.textarea.insert_char(c);
         }
 
-        // Update cursor positions (all columns increase by 1)
-        for cursor in &mut self.multi_cursor.extra_cursors {
-            cursor.1 += 1;
-        }
+        // Each entry's final flat offset is its base plus the net delta of every
+        // other operation that lies entirely before it.
+        let final_lines = self.textarea.lines().to_vec();
+        let total_final = final_lines
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
+        let finals: Vec<usize> = (0..ops.len())
+            .map(|idx| {
+                let op = &ops[idx];
+                let mut shift = 0isize;
+                for j in 0..ops.len() {
+                    if j == idx || !ops[j].apply {
+                        continue;
+                    }
+                    if ops[j].b <= op.a {
+                        shift += deltas[j];
+                    }
+                }
+                ((op.base as isize + shift).max(0) as usize).min(total_final)
+            })
+            .collect();
 
-        // Move primary cursor to its new position
-        let new_primary_col = primary_col + 1;
-        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..primary_row {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
+        let positions: Vec<(usize, usize)> = finals
+            .iter()
+            .map(|&off| offset_to_pos(&final_lines, off))
+            .collect();
+
+        // Move the primary cursor to its new position.
+        if let Some(&(row, col)) = positions.first() {
+            self.jump_to(row, col);
         }
-        for _ in 0..new_primary_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
+        // Update the extra cursors (their selections were consumed by the edit).
+        for (i, pos) in positions.iter().enumerate().skip(1) {
+            if let Some(extra_index) = entries[i].extra_index
+                && let Some(cursor) = self.multi_cursor.extra_cursors.get_mut(extra_index)
+            {
+                *cursor = CursorSelection::plain(pos.0, pos.1);
+            }
         }
     }
 
+    fn multi_cursor_insert_char(&mut self, c: char) {
+        self.multi_cursor_edit(MultiEditOp::Insert(c));
+    }
+
     fn multi_cursor_delete_char(&mut self) {
-        // Get all cursor positions sorted by row (descending)
-        let (primary_row, primary_col) = self.textarea.cursor();
-        let mut all_cursors: Vec<(usize, usize)> = self.multi_cursor.extra_cursors.clone();
-        all_cursors.push((primary_row, primary_col));
-        all_cursors.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        self.multi_cursor_edit(MultiEditOp::DeleteBackward);
+    }
 
-        // Delete at each position (from bottom to top)
-        for (row, col) in &all_cursors {
-            if *col == 0 {
-                continue; // Can't delete before start of line in multi-cursor mode
-            }
-
-            // Move to position
-            self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-            self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-            for _ in 0..*row {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-            }
-            for _ in 0..*col {
-                self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-            }
-
-            // Delete character
-            self.textarea.delete_char();
-        }
-
-        // Update cursor positions (all columns decrease by 1, but not below 0)
-        for cursor in &mut self.multi_cursor.extra_cursors {
-            if cursor.1 > 0 {
-                cursor.1 -= 1;
-            }
-        }
-
-        // Move primary cursor to its new position
-        let new_primary_col = primary_col.saturating_sub(1);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Top);
-        self.textarea.move_cursor(tui_textarea::CursorMove::Head);
-        for _ in 0..primary_row {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Down);
-        }
-        for _ in 0..new_primary_col {
-            self.textarea.move_cursor(tui_textarea::CursorMove::Forward);
-        }
+    fn multi_cursor_delete_next_char(&mut self) {
+        self.multi_cursor_edit(MultiEditOp::DeleteForward);
     }
 
     fn handle_multi_cursor_key_event(&mut self, key: KeyEvent) {
@@ -1609,6 +1810,14 @@ impl<'a> App<'a> {
                 ..
             } => {
                 self.multi_cursor_delete_char();
+            }
+            // Delete (forward)
+            KeyEvent {
+                code: KeyCode::Delete,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                self.multi_cursor_delete_next_char();
             }
             // Character input
             KeyEvent {
@@ -1992,7 +2201,7 @@ fn ui(f: &mut Frame, app: &mut App) {
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let instructions = if app.multi_cursor.active {
         format!(
-            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓ / Alt+Click: Add cursor | Alt+drag: Select",
+            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓ / Alt+Click: Add cursor | Alt+drag: Add selection",
             app.multi_cursor.extra_cursors.len() + 1
         )
     } else {
@@ -2005,41 +2214,90 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_extra_cursors(f: &mut Frame, app: &App) {
-    // The textarea's content area (inside its border) and its viewport scroll
-    // offset are tracked on `App` (see `ui`); use them to place cursor markers
-    // exactly where the corresponding cells are rendered.
-    let content = app.content_rect;
-    let (top_row, top_col) = app.scroll_top;
     let gutter = if app.show_line_numbers {
         line_number_gutter_width(app.textarea.lines().len())
     } else {
         0
     };
+    let selection_style = Style::default().bg(Color::DarkGray).fg(Color::White);
+    let cursor_style = Style::default().bg(Color::LightYellow).fg(Color::Black);
 
-    for (row, col) in &app.multi_cursor.extra_cursors {
-        let screen_row = content.y as i64 + (*row as i64 - i64::from(top_row));
-        let screen_col = content.x as i64 + (*col as i64 + gutter as i64 - i64::from(top_col));
+    for cursor in &app.multi_cursor.extra_cursors {
+        if let Some(range) = cursor.range() {
+            render_selection_range(f, app, range, gutter, selection_style);
+        }
+        render_cell(f, app, cursor.pos.0, cursor.pos.1, gutter, cursor_style);
+    }
+}
 
-        if screen_row < i64::from(content.y)
-            || screen_row >= i64::from(content.y.saturating_add(content.height))
-            || screen_col < i64::from(content.x)
-            || screen_col >= i64::from(content.x.saturating_add(content.width))
-        {
+/// Map a buffer cell to an on-screen position inside the editor content area.
+fn buffer_to_screen(app: &App, row: usize, col: usize, gutter: usize) -> Option<(u16, u16)> {
+    let content = app.content_rect;
+    let (top_row, top_col) = app.scroll_top;
+    let screen_row = i64::from(content.y) + row as i64 - i64::from(top_row);
+    let screen_col = i64::from(content.x) + col as i64 + gutter as i64 - i64::from(top_col);
+    if screen_row < i64::from(content.y)
+        || screen_row >= i64::from(content.y.saturating_add(content.height))
+        || screen_col < i64::from(content.x)
+        || screen_col >= i64::from(content.x.saturating_add(content.width))
+    {
+        return None;
+    }
+    Some((screen_col as u16, screen_row as u16))
+}
+
+/// Render a single buffer cell with the given style (cursor marker or selection
+/// highlight), clipping to the viewport.
+fn render_cell(f: &mut Frame, app: &App, row: usize, col: usize, gutter: usize, style: Style) {
+    let Some((sx, sy)) = buffer_to_screen(app, row, col, gutter) else {
+        return;
+    };
+    let lines = app.textarea.lines();
+    let ch = lines
+        .get(row)
+        .and_then(|line| line.chars().nth(col))
+        .unwrap_or(' ');
+    f.render_widget(
+        Paragraph::new(ch.to_string()).style(style),
+        Rect::new(sx, sy, 1, 1),
+    );
+}
+
+/// Highlight the inclusive selection range `(sr, sc)`..`(er, ec)`, clipped to
+/// the viewport.
+fn render_selection_range(
+    f: &mut Frame,
+    app: &App,
+    range: ((usize, usize), (usize, usize)),
+    gutter: usize,
+    style: Style,
+) {
+    let ((sr, sc), (er, ec)) = range;
+    let content = app.content_rect;
+    let (top_row, top_col) = app.scroll_top;
+    let first_row = top_row as usize;
+    let last_row = first_row.saturating_add(content.height as usize);
+    let left_col = top_col as usize;
+    let right_col = left_col.saturating_add(content.width as usize); // exclusive
+
+    for row in sr..=er {
+        if row < first_row || row >= last_row {
             continue;
         }
-
-        // Get the character at this position, or space if beyond line end
-        let lines = app.textarea.lines();
-        let ch = lines
-            .get(*row)
-            .and_then(|line| line.chars().nth(*col))
-            .unwrap_or(' ');
-
-        let cursor_char = Paragraph::new(ch.to_string())
-            .style(Style::default().bg(Color::LightYellow).fg(Color::Black));
-
-        let cursor_area = Rect::new(screen_col as u16, screen_row as u16, 1, 1);
-        f.render_widget(cursor_char, cursor_area);
+        let (mut c0, mut c1) = if row == sr && row == er {
+            (sc.min(ec), sc.max(ec))
+        } else if row == sr {
+            (sc, usize::MAX)
+        } else if row == er {
+            (0, ec)
+        } else {
+            (0, usize::MAX)
+        };
+        c0 = c0.max(left_col);
+        c1 = c1.min(right_col.saturating_sub(1));
+        for col in c0..=c1 {
+            render_cell(f, app, row, col, gutter, style);
+        }
     }
 }
 
@@ -2399,6 +2657,14 @@ mod tests {
         assert!(app.textarea.line_number_style().is_none());
     }
 
+    fn extra_positions(app: &App) -> Vec<(usize, usize)> {
+        app.multi_cursor
+            .extra_cursors
+            .iter()
+            .map(|c| c.pos)
+            .collect()
+    }
+
     #[test]
     fn add_cursor_at_enters_multi_cursor_and_dedupes() {
         let mut app = App::new("abc\ndef\nghi".to_string(), false, None);
@@ -2406,31 +2672,32 @@ mod tests {
 
         app.add_cursor_at(1, 1);
         assert!(app.multi_cursor.active);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1)]);
 
         // Adding the same position again is a no-op.
         app.add_cursor_at(1, 1);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1)]);
 
         // Adding the primary cursor position is a no-op.
         let primary = app.textarea.cursor();
         app.add_cursor_at(primary.0, primary.1);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1)]);
 
         // Adding a position beyond the document is ignored.
         app.add_cursor_at(10, 0);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1)]);
 
         // Columns are clamped to the line length.
         app.add_cursor_at(2, 99);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1), (2, 3)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1), (2, 3)]);
     }
 
     #[test]
-    fn alt_drag_commits_selection_on_mouse_up() {
+    fn alt_drag_adds_noncontiguous_selection() {
         let mut app = App::new("line one\nline two\nline three".to_string(), false, None);
         app.content_rect = Rect::new(0, 0, 40, 10);
         app.scroll_top = (0, 0);
+        let primary_before = app.textarea.cursor();
 
         // Alt+press at (0, 0)…
         app.handle_mouse_event(MouseEvent {
@@ -2439,14 +2706,14 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::ALT,
         });
-        // …drag to (2, 4) (selection is live but commits on release)…
+        // …drag to (2, 4)…
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
             column: 4,
             row: 2,
             modifiers: KeyModifiers::ALT,
         });
-        // …release commits the selection.
+        // …release adds a noncontiguous selection and restores the primary.
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
             column: 4,
@@ -2455,8 +2722,12 @@ mod tests {
         });
 
         assert!(app.alt_drag.is_none());
-        assert_eq!(app.textarea.selection_range(), Some(((0, 0), (2, 4))));
-        assert_eq!(app.textarea.cursor(), (2, 4));
+        assert_eq!(app.textarea.cursor(), primary_before);
+        assert!(app.multi_cursor.active);
+        assert_eq!(app.multi_cursor.extra_cursors.len(), 1);
+        let sel = app.multi_cursor.extra_cursors[0];
+        assert_eq!(sel.range(), Some(((0, 0), (2, 4))));
+        assert_eq!(sel.pos, (2, 4));
     }
 
     #[test]
@@ -2483,6 +2754,95 @@ mod tests {
         // click position and multi-cursor mode is entered.
         assert_eq!(app.textarea.cursor(), primary_before);
         assert!(app.multi_cursor.active);
-        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+        assert_eq!(extra_positions(&app), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn alt_drag_accumulates_selections_and_typing_affects_all() {
+        let mut app = App::new("abcd\nefgh".to_string(), false, None);
+        app.content_rect = Rect::new(0, 0, 20, 10);
+        app.scroll_top = (0, 0);
+
+        let drag = |app: &mut App, from: (u16, u16), to: (u16, u16)| {
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: from.0,
+                row: from.1,
+                modifiers: KeyModifiers::ALT,
+            });
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: to.0,
+                row: to.1,
+                modifiers: KeyModifiers::ALT,
+            });
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: to.0,
+                row: to.1,
+                modifiers: KeyModifiers::ALT,
+            });
+        };
+
+        // Select "ab" on line 0 and "ef" on line 1.
+        drag(&mut app, (0, 0), (2, 0));
+        drag(&mut app, (0, 1), (2, 1));
+        assert_eq!(app.multi_cursor.extra_cursors.len(), 2);
+
+        // Move the primary to a neutral spot (end of line 1) and type.
+        app.jump_to(1, 4);
+        app.multi_cursor_insert_char('X');
+        assert_eq!(app.textarea.lines(), &["Xcd", "XghX"]);
+    }
+
+    #[test]
+    fn multi_cursor_insert_replaces_all_selections() {
+        let mut app = App::new("abcd efgh\nijkl mnop".to_string(), false, None);
+        app.multi_cursor.active = true;
+        app.multi_cursor.entry_direction = None;
+        app.multi_cursor.original_row = 0;
+        app.multi_cursor.extra_cursors = vec![
+            CursorSelection::selected((0, 0), (0, 2)),
+            CursorSelection::selected((1, 0), (1, 2)),
+        ];
+        app.jump_to(0, 9);
+
+        app.multi_cursor_insert_char('X');
+
+        assert_eq!(app.textarea.lines(), &["Xcd efghX", "Xkl mnop"]);
+    }
+
+    #[test]
+    fn multi_cursor_backspace_deletes_all_selections() {
+        let mut app = App::new("abcd\nefgh\nijkl".to_string(), false, None);
+        app.multi_cursor.active = true;
+        app.multi_cursor.entry_direction = None;
+        app.multi_cursor.original_row = 2;
+        app.multi_cursor.extra_cursors = vec![
+            CursorSelection::selected((0, 1), (0, 3)),
+            CursorSelection::selected((1, 1), (1, 3)),
+        ];
+        app.jump_to(2, 4);
+
+        app.multi_cursor_delete_char();
+
+        assert_eq!(app.textarea.lines(), &["ad", "eh", "ijk"]);
+    }
+
+    #[test]
+    fn multi_cursor_forward_delete_affects_all_selections() {
+        let mut app = App::new("abcd\nefgh".to_string(), false, None);
+        app.multi_cursor.active = true;
+        app.multi_cursor.entry_direction = None;
+        app.multi_cursor.original_row = 0;
+        app.multi_cursor.extra_cursors = vec![
+            CursorSelection::selected((0, 1), (0, 3)),
+            CursorSelection::selected((1, 1), (1, 3)),
+        ];
+        app.jump_to(0, 0);
+
+        app.multi_cursor_delete_next_char();
+
+        assert_eq!(app.textarea.lines(), &["d", "eh"]);
     }
 }
