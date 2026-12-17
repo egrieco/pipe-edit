@@ -42,15 +42,15 @@ Mark items `[x]` as they are implemented.
 
 ### A. Unix-plumbing correctness (highest priority)
 
-- [ ] **Broken-pipe handling** — `pipe-edit | head` should not panic when stdout
+- [x] **Broken-pipe handling** — `pipe-edit | head` should not panic when stdout
       closes early; catch `io::ErrorKind::BrokenPipe` and exit quietly.
-- [ ] **Graceful errors instead of panics** — `get_clipboard_content()` currently
+- [x] **Graceful errors instead of panics** — `get_clipboard_content()` currently
       `.unwrap()`s (see TODO note in `src/main.rs`); report a friendly message to
       *stderr* and exit non-zero when no clipboard/compositor is available.
-- [ ] **Proper exit-code plumbing** — replace `std::process::exit(1)` mid-`main`
+- [x] **Proper exit-code plumbing** — replace `std::process::exit(1)` mid-`main`
       with returning `std::process::ExitCode`; document exit codes in `--help`
       (`0` success, `1` abort/failure, `2` usage).
-- [ ] **Terminal restore on external signals** — restore raw mode + alternate
+- [x] **Terminal restore on external signals** — restore raw mode + alternate
       screen when `SIGINT`/`SIGTERM` arrive from outside (not via `Ctrl+C`);
       wrap terminal setup in an RAII guard or use `signal-hook`/`ctrlc`.
 

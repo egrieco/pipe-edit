@@ -21,6 +21,19 @@ echo "some text" | pipe-edit --single-line
 pipe-edit --version
 ```
 
+## Exit Codes
+
+- `0` — success: output was written to stdout/clipboard. Also used for the
+  quiet exit when the downstream reader closes the pipe early
+  (e.g. `pipe-edit | head`).
+- `1` — abort or runtime failure (user aborted, no clipboard/compositor
+  available, terminal setup failed, …).
+- `2` — usage error: invalid command-line arguments.
+
+External `SIGINT`/`SIGTERM` (e.g. `kill -INT` from another terminal) restore the
+terminal before exiting with the conventional status (`128 + signal`). A
+keyboard `Ctrl+C` inside the editor is handled as an abort (exit `1`).
+
 ## Keyboard Shortcuts
 
 ### Editor Mode
