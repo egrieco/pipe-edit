@@ -50,6 +50,8 @@ keyboard `Ctrl+C` inside the editor is handled as an abort (exit `1`).
 - Left click - Move the cursor to the clicked position
 - Drag with left button - Select text between the press point and the pointer
 - `Alt` + left click - Add an arbitrary cursor at the clicked position (multi-cursor mode)
+- `Alt` + drag - Select text from the click point to the release point (the
+  selection is committed on mouse up)
 - Mouse gestures are only active while the editor is focused (not while the
   dialog, help, or search overlays are open)
 

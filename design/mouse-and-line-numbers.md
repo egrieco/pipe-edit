@@ -37,9 +37,28 @@ help, or search overlay is open):
 | Left click | Move primary cursor to the clicked position (exits multi-cursor mode) |
 | Drag with left button | Select text between the press point and the current pointer |
 | `Alt` + left click | Add an arbitrary cursor at the clicked position (multi-cursor mode) |
+| `Alt` + drag | Select text from the click point to the release point; committed on mouse up |
 
 `Alt+Click` is the “mouse click to add a cursor” path from TODO's multi-cursor
 note, giving truly arbitrary (independent-column) cursor placement.
+
+### `Alt` + drag selection
+
+`Alt+Click` and `Alt+drag` share one press: the press anchors a selection at the
+click point (primary cursor moved there, selection started) without committing
+anything. State is held in an `AltDrag { anchor, original_primary, moved }`.
+
+- If the pointer moves before release (`moved == true`), drag events extend the
+  live selection; release **commits** it — the textarea keeps the selection on
+  the primary cursor and multi-cursor mode is exited (the extra cursors are
+  cleared without disturbing the selection).
+- If the pointer never moves, release is a plain `Alt+Click`: the primary cursor
+  is restored to `original_primary` and an arbitrary cursor is added at the
+  anchor (the original single-click behavior).
+
+This keeps one gesture family (`Alt` + mouse) doing two useful things — adding
+cursors on click, selecting on drag — with the selection finalized only on mouse
+up as requested.
 
 ### Coordinate mapping
 
