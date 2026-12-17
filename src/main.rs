@@ -120,6 +120,20 @@ impl MultiCursorState {
     }
 }
 
+/// In-progress `Alt+Click` / `Alt+drag` gesture.
+///
+/// A press anchors a selection at the click point. If the pointer moves before
+/// release, the gesture commits a selection on mouse up; otherwise it is a
+/// plain `Alt+Click` that adds an arbitrary cursor (see `handle_mouse_event`).
+struct AltDrag {
+    /// Buffer position where the gesture was pressed.
+    anchor: (usize, usize),
+    /// Primary cursor position before the gesture (restored for a plain click).
+    original_primary: (usize, usize),
+    /// Whether any drag motion happened between press and release.
+    moved: bool,
+}
+
 impl SearchState {
     fn new() -> Self {
         Self {
@@ -289,6 +303,7 @@ fn get_help_lines() -> Vec<&'static str> {
         "  Mouse:",
         "    Left click      Place cursor; drag to select",
         "    Alt+Click       Add another cursor (multi-cursor)",
+        "    Alt+drag        Select from click point to release",
         "",
         "  View:",
         "    Alt+N           Toggle line numbers",
@@ -315,6 +330,8 @@ struct App<'a> {
     show_line_numbers: bool,
     /// True while the left mouse button is held for drag-selection.
     mouse_dragging: bool,
+    /// In-progress `Alt+Click` / `Alt+drag` gesture (see `handle_mouse_event`).
+    alt_drag: Option<AltDrag>,
     /// (top_row, top_col) scroll offset of the textarea viewport. tui-textarea
     /// does not expose its scroll position, so we mirror it after every render
     /// using the same functions the widget's `render` uses (see
@@ -345,6 +362,7 @@ impl<'a> App<'a> {
             multi_cursor: MultiCursorState::new(),
             show_line_numbers: false,
             mouse_dragging: false,
+            alt_drag: None,
             scroll_top: (0, 0),
             content_rect: Rect::default(),
         }
@@ -493,6 +511,12 @@ impl<'a> App<'a> {
 
     /// Handle a crossterm mouse event. Only the editor and multi-cursor modes
     /// respond; overlay modes (dialog, help, search) ignore the mouse.
+    ///
+    /// Gestures:
+    /// - Left click / drag: the cursor / select (exits multi-cursor mode).
+    /// - `Alt+Click`: add an arbitrary cursor (multi-cursor mode).
+    /// - `Alt+drag`: select from the click point to the release point; the
+    ///   selection is committed on mouse up.
     fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         if self.show_dialog || self.show_help || self.search.active {
             return;
@@ -523,9 +547,23 @@ impl<'a> App<'a> {
 
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                // A fresh press abandons any previous Alt-gesture.
+                self.alt_drag = None;
                 if modifiers.contains(KeyModifiers::ALT) {
-                    // Alt+Click: add an arbitrary cursor.
-                    self.add_cursor_at(buf_row, buf_col);
+                    // Alt+Click / Alt+drag: anchor at the press point and begin
+                    // a selection. Nothing is committed yet — a plain release
+                    // adds a cursor, while a drag commits a selection on mouse up.
+                    self.alt_drag = Some(AltDrag {
+                        anchor: (buf_row, buf_col),
+                        original_primary: self.textarea.cursor(),
+                        moved: false,
+                    });
+                    self.textarea.cancel_selection();
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                        buf_row as u16,
+                        buf_col as u16,
+                    ));
+                    self.textarea.start_selection();
                 } else {
                     // Plain click: exit multi-cursor mode, place the primary
                     // cursor, and start a drag-selection.
@@ -539,15 +577,42 @@ impl<'a> App<'a> {
                     self.mouse_dragging = true;
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.mouse_dragging => {
-                // Extend the selection to the current pointer position.
-                self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
-                    buf_row as u16,
-                    buf_col as u16,
-                ));
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = &mut self.alt_drag {
+                    // Alt+drag: extend the live selection to the pointer.
+                    drag.moved = true;
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                        buf_row as u16,
+                        buf_col as u16,
+                    ));
+                } else if self.mouse_dragging {
+                    // Plain drag-selection.
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                        buf_row as u16,
+                        buf_col as u16,
+                    ));
+                }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.mouse_dragging = false;
+                if let Some(drag) = self.alt_drag.take() {
+                    if drag.moved {
+                        // Alt+drag: the selection is already live on the primary
+                        // cursor; commit it and leave multi-cursor mode.
+                        self.multi_cursor.active = false;
+                        self.multi_cursor.extra_cursors.clear();
+                        self.multi_cursor.entry_direction = None;
+                    } else {
+                        // Plain Alt+click: restore the primary cursor and add an
+                        // arbitrary cursor at the press point.
+                        self.textarea.cancel_selection();
+                        self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                            drag.original_primary.0 as u16,
+                            drag.original_primary.1 as u16,
+                        ));
+                        self.add_cursor_at(drag.anchor.0, drag.anchor.1);
+                    }
+                }
             }
             _ => {}
         }
@@ -1927,7 +1992,7 @@ fn ui(f: &mut Frame, app: &mut App) {
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let instructions = if app.multi_cursor.active {
         format!(
-            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓ / Alt+Click: Add cursor",
+            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓ / Alt+Click: Add cursor | Alt+drag: Select",
             app.multi_cursor.extra_cursors.len() + 1
         )
     } else {
@@ -2359,5 +2424,65 @@ mod tests {
         // Columns are clamped to the line length.
         app.add_cursor_at(2, 99);
         assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn alt_drag_commits_selection_on_mouse_up() {
+        let mut app = App::new("line one\nline two\nline three".to_string(), false, None);
+        app.content_rect = Rect::new(0, 0, 40, 10);
+        app.scroll_top = (0, 0);
+
+        // Alt+press at (0, 0)…
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::ALT,
+        });
+        // …drag to (2, 4) (selection is live but commits on release)…
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::ALT,
+        });
+        // …release commits the selection.
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::ALT,
+        });
+
+        assert!(app.alt_drag.is_none());
+        assert_eq!(app.textarea.selection_range(), Some(((0, 0), (2, 4))));
+        assert_eq!(app.textarea.cursor(), (2, 4));
+    }
+
+    #[test]
+    fn alt_click_without_drag_adds_cursor_and_restores_primary() {
+        let mut app = App::new("abc\ndef\nghi".to_string(), false, None);
+        app.content_rect = Rect::new(0, 0, 20, 10);
+        app.scroll_top = (0, 0);
+        let primary_before = app.textarea.cursor();
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::ALT,
+        });
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::ALT,
+        });
+
+        // The primary cursor is untouched; an arbitrary cursor is added at the
+        // click position and multi-cursor mode is entered.
+        assert_eq!(app.textarea.cursor(), primary_before);
+        assert!(app.multi_cursor.active);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
     }
 }
