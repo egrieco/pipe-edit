@@ -1,4 +1,8 @@
 use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arboard::Clipboard;
 use clap::Parser;
@@ -14,6 +18,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, Paragraph},
 };
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use tui_textarea::TextArea;
 
 // Include build-time information
@@ -37,9 +42,12 @@ fn get_version_string() -> String {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "pipe-edit")]
-#[command(about = "A TUI editor for manually modifying data piped from stdin or the clipboard.")]
-#[command(version = None)] // Disable default version, we'll handle it ourselves
+#[command(
+    name = "pipe-edit",
+    about = "A TUI editor for manually modifying data piped from stdin or the clipboard.",
+    version = None, // Disable default version, we'll handle it ourselves
+    after_help = "\nEXIT CODES:\n  0  Success — output was written to stdout/clipboard (also used for the quiet exit when the downstream reader closes the pipe early, e.g. `pipe-edit | head`).\n  1  Abort or runtime failure (e.g. the user aborted, or no clipboard/compositor is available).\n  2  Usage error — invalid command-line arguments.\n"
+)]
 struct Args {
     /// Output to clipboard instead of stdout
     #[arg(short, long)]
@@ -1371,11 +1379,16 @@ impl<'a> App<'a> {
     }
 }
 
-fn get_clipboard_content() -> String {
+fn get_clipboard_content() -> Result<String, io::Error> {
     Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_text())
-        // TODO handle these errors more gracefully
-        .unwrap()
+        .map_err(|e| {
+            io::Error::other(format!(
+                "could not read the system clipboard: {e}; \
+                 pipe input via stdin (e.g. `echo hello | pipe-edit`) or install a \
+                 clipboard provider such as wl-clipboard (Wayland) or xclip/xsel (X11)"
+            ))
+        })
 }
 
 fn set_clipboard_content(content: &str) -> Result<(), arboard::Error> {
@@ -1389,56 +1402,200 @@ fn process_single_line_input(input: &str) -> String {
     input.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
-fn main() -> io::Result<()> {
-    let args = Args::parse();
+/// Conventional exit code for failure (see the `--help` text).
+const EXIT_FAILURE: u8 = 1;
 
-    // Handle --version flag
-    if args.version {
-        println!("pipe-edit {}", get_version_string());
-        return Ok(());
+/// RAII guard that restores the terminal (raw mode + alternate screen) on drop.
+///
+/// Restoring is idempotent: once `restore` has run, later attempts are no-ops.
+/// This ensures the terminal is left in a usable state no matter how `run`
+/// exits — normal completion, an error, or an external signal.
+struct TerminalGuard {
+    restored: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        Self { restored: false }
     }
 
-    // Read input from STDIN if it's not a terminal (i.e., piped input)
-    // Otherwise, read from clipboard
-    let (initial_content, header) = if args.question.is_some() {
-        // --question flag: ignore stdin/clipboard, start empty
+    fn restore(&mut self) -> io::Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.restored = true;
+
+        // Attempt both regardless of individual failures so the terminal ends up
+        // in the best state we can manage.
+        let raw_result = disable_raw_mode();
+        let alt_result = execute!(io::stderr(), LeaveAlternateScreen);
+
+        raw_result?;
+        alt_result?;
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Map the signal flags to an external signal, if one was received.
+///
+/// SIGTERM takes precedence over SIGINT so that a terminate request is honoured
+/// even if Ctrl+C arrived at almost the same time.
+fn received_signal(sigint: &AtomicBool, sigterm: &AtomicBool) -> Option<i32> {
+    if sigterm.load(Ordering::Relaxed) {
+        Some(SIGTERM)
+    } else if sigint.load(Ordering::Relaxed) {
+        Some(SIGINT)
+    } else {
+        None
+    }
+}
+
+/// Read the initial editor content: piped stdin, the clipboard, or empty for
+/// `--question`.
+fn read_initial_content(args: &Args) -> Result<(String, Option<String>), io::Error> {
+    if args.question.is_some() {
         let header = args
             .question
             .clone()
             .unwrap()
             .unwrap_or_else(|| "Editor".to_string());
-        (String::new(), Some(header))
+        Ok((String::new(), Some(header)))
     } else if !io::stdin().is_terminal() {
         let mut buffer = String::new();
-        io::stdin().read_to_string(&mut buffer)?;
-        (buffer, None)
+        io::stdin()
+            .read_to_string(&mut buffer)
+            .map_err(|e| io::Error::other(format!("failed to read piped stdin: {e}")))?;
+        Ok((buffer, None))
     } else {
-        (get_clipboard_content(), None)
-    };
+        Ok((get_clipboard_content()?, None))
+    }
+}
 
-    // Process input for single-line mode if enabled
+/// Write the edited content to stdout or the clipboard.
+///
+/// Diagnostics go to stderr, so stdout carries only the program's data output.
+fn write_output(app: &App, args: &Args) -> Result<(), io::Error> {
+    if args.clipboard {
+        let content = app.get_content();
+        let output = if args.single_line {
+            content.trim_end_matches(['\r', '\n'])
+        } else {
+            content.as_str()
+        };
+        set_clipboard_content(output).map_err(|e| io::Error::other(format!("Clipboard error: {e}")))
+    } else {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        write_stdout(&mut lock, app, args)
+    }
+}
+
+/// Write the edited content to a generic writer (`stdout` in production).
+///
+/// Flushing happens here so that a downstream reader closing the pipe early
+/// (e.g. `pipe-edit | head`) surfaces as a `BrokenPipe` error in this function,
+/// not after the process has reported success.
+fn write_stdout<W: Write>(writer: &mut W, app: &App, args: &Args) -> Result<(), io::Error> {
+    let content = app.get_content();
+    if args.single_line {
+        // In single-line mode, don't add a trailing newline.
+        let output = content.trim_end_matches(['\r', '\n']);
+        writer.write_all(output.as_bytes())?;
+    } else {
+        writer.write_all(content.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, io::Error> {
+    let args = Args::parse();
+
+    // Handle --version flag.
+    if args.version {
+        println!("pipe-edit {}", get_version_string());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Install signal handlers before the terminal enters raw mode. crossterm
+    // raw mode disables ISIG, so a *keyboard* Ctrl+C arrives as a key event and
+    // is handled by the editor; these handlers only catch external
+    // SIGINT/SIGTERM (e.g. `kill -INT`). The handlers only set flags, which the
+    // main loop polls, so the terminal can be restored before exiting.
+    let sigint_received = Arc::new(AtomicBool::new(false));
+    let sigterm_received = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, Arc::clone(&sigint_received))
+        .map_err(|e| io::Error::other(format!("could not install SIGINT handler: {e}")))?;
+    signal_hook::flag::register(SIGTERM, Arc::clone(&sigterm_received))
+        .map_err(|e| io::Error::other(format!("could not install SIGTERM handler: {e}")))?;
+
+    let (initial_content, header) = read_initial_content(&args)?;
+
+    // If a signal arrived while reading input, honour it before entering the TUI.
+    if let Some(sig) = received_signal(&sigint_received, &sigterm_received) {
+        signal_hook::low_level::raise(sig)
+            .map_err(|e| io::Error::other(format!("could not re-raise signal {sig}: {e}")))?;
+        // Only reached if `raise` unexpectedly returned without terminating.
+        return Ok(ExitCode::from(EXIT_FAILURE));
+    }
+
+    // Process input for single-line mode if enabled.
     let initial_content = if args.single_line {
         process_single_line_input(&initial_content)
     } else {
         initial_content
     };
 
-    // Set up terminal
+    // Set up the terminal. The guard restores it on every exit path, including
+    // errors after this point and external signals.
     enable_raw_mode()?;
-    let mut stderr = io::stderr();
-    execute!(stderr, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stderr);
+    let mut guard = TerminalGuard::new();
+    execute!(io::stderr(), EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(io::stderr());
     let mut terminal = Terminal::new(backend)?;
 
-    // Create app
     let mut app = App::new(initial_content, args.single_line, header);
 
-    // Main loop
-    loop {
-        terminal.draw(|f| ui(f, &mut app))?;
+    let mut external_signal: Option<i32> = None;
 
-        if let Event::Key(key) = event::read()? {
-            app.handle_key_event(key);
+    // Render the initial frame, then only re-render after events. Poll for
+    // events with a short timeout so external signals are noticed promptly
+    // (crossterm reads from a background thread, so a blocking read would not
+    // be interrupted by our handler).
+    terminal.draw(|f| ui(f, &mut app))?;
+    loop {
+        if let Some(sig) = received_signal(&sigint_received, &sigterm_received) {
+            external_signal = Some(sig);
+            break;
+        }
+
+        let has_event = match event::poll(Duration::from_millis(50)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+            Err(e) => return Err(e),
+        };
+
+        if has_event {
+            if let Event::Key(key) = event::read()? {
+                app.handle_key_event(key);
+            }
+            terminal.draw(|f| ui(f, &mut app))?;
         }
 
         if app.should_exit {
@@ -1446,35 +1603,29 @@ fn main() -> io::Result<()> {
         }
     }
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    // Restore the terminal before producing any output.
+    guard.restore()?;
 
-    // Output if requested
+    if let Some(sig) = external_signal {
+        // Re-raise with the default disposition so the shell observes the
+        // conventional exit status (128 + signal), e.g. 143 for SIGTERM.
+        signal_hook::low_level::raise(sig)
+            .map_err(|e| io::Error::other(format!("could not re-raise signal {sig}: {e}")))?;
+        return Ok(ExitCode::from(EXIT_FAILURE));
+    }
+
     if app.exit_with_output {
-        let content = app.get_content();
-        if args.clipboard {
-            // For clipboard, strip trailing CR/LF in single-line mode
-            let output = if args.single_line {
-                content.trim_end_matches(['\r', '\n'])
-            } else {
-                &content
-            };
-            set_clipboard_content(output)
-                .map_err(|e| io::Error::other(format!("Clipboard error: {}", e)))?;
-        } else {
-            if args.single_line {
-                // In single-line mode, don't add trailing newline
-                let output = content.trim_end_matches(['\r', '\n']);
-                io::stdout().write_all(output.as_bytes())?;
-            } else {
-                io::stdout().write_all(content.as_bytes())?;
-                io::stdout().write_all(b"\n")?;
-            }
+        match write_output(&app, &args) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            // The downstream reader closed the pipe early (e.g.
+            // `pipe-edit | head`): exit quietly, not as an error.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+            Err(e) => Err(e),
         }
-        Ok(())
     } else {
-        std::process::exit(1);
+        // Aborted (e.g. Ctrl+C/Ctrl+Q/Ctrl+W or the dialog's Abort): exit
+        // non-zero, nothing written.
+        Ok(ExitCode::from(EXIT_FAILURE))
     }
 }
 
@@ -1786,4 +1937,95 @@ fn render_help(f: &mut Frame, app: &mut App) {
         .style(Style::default().fg(Color::White).bg(Color::DarkGray));
 
     f.render_widget(help_paragraph, help_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_line_squeezes_whitespace() {
+        assert_eq!(
+            process_single_line_input("  hello \n world "),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn single_line_empty_input() {
+        assert_eq!(process_single_line_input(""), "");
+    }
+
+    #[test]
+    fn exit_codes_match_documented_values() {
+        // ExitCode exposes no public accessor for its raw value, so compare
+        // against known-built values instead.
+        assert_eq!(ExitCode::SUCCESS, ExitCode::from(0));
+        assert_eq!(ExitCode::from(EXIT_FAILURE), ExitCode::from(1));
+    }
+
+    #[test]
+    fn received_signal_prefers_sigterm() {
+        let sigint = AtomicBool::new(true);
+        let sigterm = AtomicBool::new(true);
+        assert_eq!(received_signal(&sigint, &sigterm), Some(SIGTERM));
+    }
+
+    #[test]
+    fn received_signal_reports_sigint() {
+        let sigint = AtomicBool::new(true);
+        let sigterm = AtomicBool::new(false);
+        assert_eq!(received_signal(&sigint, &sigterm), Some(SIGINT));
+    }
+
+    #[test]
+    fn received_signal_none_when_clear() {
+        let sigint = AtomicBool::new(false);
+        let sigterm = AtomicBool::new(false);
+        assert_eq!(received_signal(&sigint, &sigterm), None);
+    }
+
+    fn args(single_line: bool) -> Args {
+        Args {
+            clipboard: false,
+            single_line,
+            version: false,
+            question: None,
+        }
+    }
+
+    #[test]
+    fn stdout_write_appends_newline() {
+        let app = App::new("a\nb".to_string(), false, None);
+        let mut buf = Vec::new();
+        write_stdout(&mut buf, &app, &args(false)).unwrap();
+        assert_eq!(buf, b"a\nb\n");
+    }
+
+    #[test]
+    fn stdout_write_single_line_omits_trailing_newline() {
+        let app = App::new(" a \n b ".to_string(), true, None);
+        let mut buf = Vec::new();
+        write_stdout(&mut buf, &app, &args(true)).unwrap();
+        assert_eq!(buf, b"a b");
+    }
+
+    #[test]
+    fn stdout_write_surfaces_broken_pipe() {
+        struct BrokenPipeWriter;
+
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let app = App::new("hello".to_string(), false, None);
+        let err = write_stdout(&mut BrokenPipeWriter, &app, &args(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 }
