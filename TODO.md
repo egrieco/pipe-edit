@@ -57,10 +57,12 @@ Mark items `[x]` as they are implemented.
 ### B. Editor functionality (high value, moderate effort)
 
 - [ ] **Replace (single + all)** — largest functional gap; pairs with existing search.
+  - [ ] Add a replacements field below the search field when replacement mode is active.
+  - [ ] Preview the replacements when focus is on the replacements field.
 - [ ] **Case-insensitive search toggle** — e.g. `Alt+C` in search mode.
 - [ ] **Mouse support** — click to place cursor / select; also the natural path
-      to arbitrary cursors (see backlog).
-- [ ] **Line numbers toggle** and **read-only/view mode** (`--view`).
+      to arbitrary cursors (see backlog). Does `Alt` or `Ctrl` combined with click make more sense for enabling multiple selections. The other should enable rectangular selection (though maybe this should only happen if `Shift` is held as well.).
+- [ ] **Line numbers toggle**: need to decide on a keybinding.
 
 ### C. CLI completeness
 
