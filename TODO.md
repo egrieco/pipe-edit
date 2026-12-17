@@ -11,12 +11,14 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` backlog
       - Covered by the `tui-textarea` defaults: `PageUp`/`PageDown` scroll by
         page; `Home`/`End` move to the start/end of the current line.
       - If document-level navigation is wanted, add `Ctrl+Home`/`Ctrl+End`.
-- [~] **Multiple cursors**
-      - Basic column-aligned (rectangular-ish) multi-cursor is implemented via
-        `Alt+Shift+Up/Down`; edits apply to all cursors.
-      - Arbitrary placement (independent columns per cursor) is available via
-        `Alt+Click` (mouse). Remaining: rectangular (column-block) selection
-        via keyboard/mouse.
+- [x] **Multiple cursors**
+      - Column-aligned (rectangular-ish) multi-cursor via `Alt+Shift+Up/Down`;
+        edits apply to all cursors.
+      - Arbitrary placement (independent columns per cursor) via `Alt+Click`
+        (mouse).
+      - Noncontiguous selections via `Alt+drag`: typing / backspace / forward
+        delete apply to every selection at once.
+      - Remaining: rectangular (column-block) selection via keyboard/mouse.
 - [~] **Clipboard output (`--clipboard`)**
       - The flag and an `arboard` backend exist, but the selection is not
         persisted on Linux once the process exits; requires spawning a
@@ -62,7 +64,8 @@ Mark items `[x]` as they are implemented.
   - [ ] Preview the replacements when focus is on the replacements field.
 - [ ] **Case-insensitive search toggle** — e.g. `Alt+C` in search mode.
 - [x] **Mouse support** — click to place cursor / drag to select; `Alt+Click`
-      adds an arbitrary cursor (the natural path to arbitrary cursors).
+      adds an arbitrary cursor; `Alt+drag` adds a noncontiguous selection
+      (typing/deleting affects all selections).
       Deferred: rectangular selection via mouse (see design notes).
 - [x] **Line numbers toggle** — `Alt+N` toggles the gutter.
 

@@ -37,7 +37,7 @@ help, or search overlay is open):
 | Left click | Move primary cursor to the clicked position (exits multi-cursor mode) |
 | Drag with left button | Select text between the press point and the current pointer |
 | `Alt` + left click | Add an arbitrary cursor at the clicked position (multi-cursor mode) |
-| `Alt` + drag | Select text from the click point to the release point; committed on mouse up |
+| `Alt` + drag | Add a **noncontiguous selection** from the click point to the release point; typing/deleting affects every selection |
 
 `Alt+Click` is the “mouse click to add a cursor” path from TODO's multi-cursor
 note, giving truly arbitrary (independent-column) cursor placement.
@@ -49,16 +49,52 @@ click point (primary cursor moved there, selection started) without committing
 anything. State is held in an `AltDrag { anchor, original_primary, moved }`.
 
 - If the pointer moves before release (`moved == true`), drag events extend the
-  live selection; release **commits** it — the textarea keeps the selection on
-  the primary cursor and multi-cursor mode is exited (the extra cursors are
-  cleared without disturbing the selection).
+  live selection; release **adds it as a new noncontiguous selection** in
+  multi-cursor mode and restores the primary cursor to `original_primary` (the
+  selection itself is kept).
 - If the pointer never moves, release is a plain `Alt+Click`: the primary cursor
   is restored to `original_primary` and an arbitrary cursor is added at the
   anchor (the original single-click behavior).
 
 This keeps one gesture family (`Alt` + mouse) doing two useful things — adding
-cursors on click, selecting on drag — with the selection finalized only on mouse
-up as requested.
+cursors on click, selecting on drag — with the final result captured only on
+mouse up as requested.
+
+### Multi-cursor state: selections, not just cursors
+
+To support editing that affects every noncontiguous selection, extra cursors
+changed from `Vec<(usize, usize)>` to `Vec<CursorSelection>`, where each entry is
+
+```rust
+struct CursorSelection {
+    pos: (usize, usize),        // active end of the selection (the cursor)
+    start: Option<(usize, usize)>, // anchor; None = plain cursor
+}
+```
+
+The primary cursor + selection remain in the `TextArea` itself. `Alt+drag`
+(previously `Alt+Click`) adds a `CursorSelection::selected(anchor, active)`;
+`Alt+Click` and `Alt+Shift+Up/Down` add `CursorSelection::plain(...)`.
+
+### Editing all selections
+
+`multi_cursor_edit(op)` (with `multi_cursor_insert_char`,
+`multi_cursor_delete_char`, `multi_cursor_delete_next_char` wrappers — backspace
+and forward-delete were previously missing from the multi-cursor key handler)
+applies one edit to the primary and every extra cursor/selection:
+
+1. Compute each cursor's edit as flat offsets (`offset_of`/`offset_to_pos`),
+   replacing selections by the typed text or deleting them; a plain cursor
+   inserts/deletes at its position (backspace deletes backward, forward-delete
+   deletes toward the end of the buffer).
+2. Apply edits from the bottom of the buffer upward, so already-applied edits
+   (which sit below) never shift the coordinates of the ones still to come.
+3. Afterward, compute each cursor's final offset from its base + the net delta
+   of every edit that lies entirely before it (capped at the buffer length) and
+   restore all cursors as plain cursors (selections are consumed by the edit).
+
+Typing into a selection replaces it; backspace/forward-delete on a selection
+delete it; on a plain cursor they delete one char as usual.
 
 ### Coordinate mapping
 
