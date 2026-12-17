@@ -7,7 +7,10 @@ use std::time::Duration;
 use arboard::Clipboard;
 use clap::Parser;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -186,6 +189,66 @@ impl SearchState {
     }
 }
 
+/// Number of decimal digits in `n` (the same as tui-textarea's internal
+/// `num_digits`, but returning `usize`). Used to compute the line-number gutter
+/// width. `n` is always >= 1 (a `TextArea` always holds at least one line).
+fn digit_count(n: usize) -> usize {
+    n.to_string().len()
+}
+
+/// Width in cells of the line-number gutter, matching tui-textarea's rendering:
+/// one cell per digit of the line count, plus a two-cell margin.
+fn line_number_gutter_width(line_count: usize) -> usize {
+    digit_count(line_count) + 2
+}
+
+/// Mirror of tui-textarea's `next_scroll_top` (see `widget.rs`): given the
+/// previous scroll offset and the cursor position, compute the scroll offset
+/// that keeps the cursor inside the visible `len` rows.
+fn next_scroll_top(prev_top: u16, cursor: u16, len: u16) -> u16 {
+    if cursor < prev_top {
+        cursor
+    } else if prev_top.saturating_add(len) <= cursor {
+        cursor.saturating_add(1).saturating_sub(len)
+    } else {
+        prev_top
+    }
+}
+
+/// Map a screen coordinate (as reported by crossterm mouse events) to a buffer
+/// (row, col) position, given the last-rendered content rect, the viewport
+/// scroll offset, the line-number gutter width, and the line count.
+///
+/// Returns `None` when the point is outside the content rect (e.g. on the
+/// border or the status bar). Rows are clamped to the last line; columns may
+/// exceed a line's length and are clamped later by `CursorMove::Jump`.
+fn screen_to_buffer(
+    screen_col: u16,
+    screen_row: u16,
+    content: Rect,
+    scroll_top: (u16, u16),
+    gutter_width: usize,
+    line_count: usize,
+) -> Option<(usize, usize)> {
+    if !(content.x..content.x.saturating_add(content.width)).contains(&screen_col) {
+        return None;
+    }
+    if !(content.y..content.y.saturating_add(content.height)).contains(&screen_row) {
+        return None;
+    }
+
+    // The gutter is rendered as a prefix of each text row, so the on-screen
+    // column maps into a "stream" column (gutter included) that we convert back
+    // to a buffer column by subtracting the gutter width. This stays correct
+    // even when the view is scrolled horizontally.
+    let stream_col = i64::from(screen_col) - i64::from(content.x) + i64::from(scroll_top.1);
+    let col = (stream_col - gutter_width as i64).max(0) as usize;
+
+    let row = i64::from(screen_row) - i64::from(content.y) + i64::from(scroll_top.0);
+    let row = row.max(0) as usize;
+    Some((row.min(line_count.saturating_sub(1)), col))
+}
+
 fn get_help_lines() -> Vec<&'static str> {
     vec![
         "",
@@ -220,7 +283,15 @@ fn get_help_lines() -> Vec<&'static str> {
         "  Multi-cursor:",
         "    Alt+Shift+Up    Add cursor above",
         "    Alt+Shift+Down  Add cursor below",
+        "    Alt+Click       Add cursor at click position",
         "    Esc             Exit multi-cursor mode",
+        "",
+        "  Mouse:",
+        "    Left click      Place cursor; drag to select",
+        "    Alt+Click       Add another cursor (multi-cursor)",
+        "",
+        "  View:",
+        "    Alt+N           Toggle line numbers",
         "",
         "  Other:",
         "    Esc             Open exit menu",
@@ -240,6 +311,18 @@ struct App<'a> {
     single_line_mode: bool,
     search: SearchState,
     multi_cursor: MultiCursorState,
+    /// Whether the line-number gutter is shown (mirrored onto `textarea`).
+    show_line_numbers: bool,
+    /// True while the left mouse button is held for drag-selection.
+    mouse_dragging: bool,
+    /// (top_row, top_col) scroll offset of the textarea viewport. tui-textarea
+    /// does not expose its scroll position, so we mirror it after every render
+    /// using the same functions the widget's `render` uses (see
+    /// `refresh_scroll` and `design/mouse-and-line-numbers.md`).
+    scroll_top: (u16, u16),
+    /// Inner content rect of the textarea widget (inside its border) as last
+    /// rendered, used to map mouse coordinates to buffer coordinates.
+    content_rect: Rect,
 }
 
 impl<'a> App<'a> {
@@ -260,6 +343,10 @@ impl<'a> App<'a> {
             single_line_mode,
             search: SearchState::new(),
             multi_cursor: MultiCursorState::new(),
+            show_line_numbers: false,
+            mouse_dragging: false,
+            scroll_top: (0, 0),
+            content_rect: Rect::default(),
         }
     }
 
@@ -336,6 +423,133 @@ impl<'a> App<'a> {
             self.handle_multi_cursor_key_event(key);
         } else {
             self.handle_editor_key_event(key);
+        }
+    }
+
+    /// Toggle the line-number gutter (bound to `Alt+N`).
+    fn toggle_line_numbers(&mut self) {
+        self.show_line_numbers = !self.show_line_numbers;
+        if self.show_line_numbers {
+            self.textarea
+                .set_line_number_style(Style::default().fg(Color::DarkGray));
+        } else {
+            self.textarea.remove_line_number();
+        }
+    }
+
+    /// Mirror of tui-textarea's `scroll_top_col` (`scroll.rs`): compute the
+    /// horizontal scroll offset that keeps the cursor column visible, adjusting
+    /// for the line-number gutter when it is shown.
+    fn next_scroll_top_col(&self, prev_top: u16, cursor: u16, width: u16) -> u16 {
+        let mut c = cursor;
+        if self.show_line_numbers {
+            let lnum = line_number_gutter_width(self.textarea.lines().len()) as u16;
+            if c <= lnum {
+                c = c.saturating_mul(2);
+            } else {
+                c = c.saturating_add(lnum);
+            }
+        }
+        next_scroll_top(prev_top, c, width)
+    }
+
+    /// Recompute the mirrored viewport scroll offset after a render, using the
+    /// same inputs the textarea widget uses (previous scroll, cursor, and inner
+    /// content size). Called at the end of `ui` so the mirror always matches
+    /// what is on screen.
+    fn refresh_scroll(&mut self, content_height: u16, content_width: u16) {
+        let height = content_height.max(1);
+        let width = content_width.max(1);
+        let (row, col) = self.textarea.cursor();
+        let (prev_row, prev_col) = self.scroll_top;
+        let top_row = next_scroll_top(prev_row, row as u16, height);
+        let top_col = self.next_scroll_top_col(prev_col, col as u16, width);
+        self.scroll_top = (top_row, top_col);
+    }
+
+    /// Add an arbitrary cursor at `(row, col)` (bound to `Alt+Click`), entering
+    /// multi-cursor mode if needed. No-op if the position already hosts a cursor.
+    fn add_cursor_at(&mut self, row: usize, col: usize) {
+        let line_count = self.textarea.lines().len();
+        if row >= line_count {
+            return;
+        }
+        let col = col.min(self.textarea.lines()[row].len());
+
+        let primary = self.textarea.cursor();
+        if primary == (row, col) || self.multi_cursor.extra_cursors.contains(&(row, col)) {
+            return;
+        }
+
+        if !self.multi_cursor.active {
+            self.multi_cursor.active = true;
+            self.multi_cursor.entry_direction = None;
+            self.multi_cursor.original_row = primary.0;
+            self.multi_cursor.extra_cursors.clear();
+        }
+
+        self.multi_cursor.extra_cursors.push((row, col));
+    }
+
+    /// Handle a crossterm mouse event. Only the editor and multi-cursor modes
+    /// respond; overlay modes (dialog, help, search) ignore the mouse.
+    fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+        if self.show_dialog || self.show_help || self.search.active {
+            return;
+        }
+
+        let MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        } = mouse;
+
+        let gutter_width = if self.show_line_numbers {
+            line_number_gutter_width(self.textarea.lines().len())
+        } else {
+            0
+        };
+        let Some((buf_row, buf_col)) = screen_to_buffer(
+            column,
+            row,
+            self.content_rect,
+            self.scroll_top,
+            gutter_width,
+            self.textarea.lines().len(),
+        ) else {
+            return;
+        };
+
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if modifiers.contains(KeyModifiers::ALT) {
+                    // Alt+Click: add an arbitrary cursor.
+                    self.add_cursor_at(buf_row, buf_col);
+                } else {
+                    // Plain click: exit multi-cursor mode, place the primary
+                    // cursor, and start a drag-selection.
+                    self.exit_multi_cursor_mode();
+                    self.textarea.cancel_selection();
+                    self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                        buf_row as u16,
+                        buf_col as u16,
+                    ));
+                    self.textarea.start_selection();
+                    self.mouse_dragging = true;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.mouse_dragging => {
+                // Extend the selection to the current pointer position.
+                self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+                    buf_row as u16,
+                    buf_col as u16,
+                ));
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_dragging = false;
+            }
+            _ => {}
         }
     }
 
@@ -858,6 +1072,14 @@ impl<'a> App<'a> {
             } if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.textarea.delete_word();
             }
+            // Toggle line numbers: Alt+N
+            KeyEvent {
+                code: KeyCode::Char('n'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            } => {
+                self.toggle_line_numbers();
+            }
             _ => {
                 self.textarea.input(key);
             }
@@ -1374,6 +1596,14 @@ impl<'a> App<'a> {
                 self.should_exit = true;
                 self.exit_with_output = false;
             }
+            // Toggle line numbers: Alt+N
+            KeyEvent {
+                code: KeyCode::Char('n'),
+                modifiers: KeyModifiers::ALT,
+                ..
+            } => {
+                self.toggle_line_numbers();
+            }
             _ => {}
         }
     }
@@ -1428,7 +1658,7 @@ impl TerminalGuard {
         // Attempt both regardless of individual failures so the terminal ends up
         // in the best state we can manage.
         let raw_result = disable_raw_mode();
-        let alt_result = execute!(io::stderr(), LeaveAlternateScreen);
+        let alt_result = execute!(io::stderr(), LeaveAlternateScreen, DisableMouseCapture);
 
         raw_result?;
         alt_result?;
@@ -1566,7 +1796,7 @@ fn run() -> Result<ExitCode, io::Error> {
     // errors after this point and external signals.
     enable_raw_mode()?;
     let mut guard = TerminalGuard::new();
-    execute!(io::stderr(), EnterAlternateScreen)?;
+    execute!(io::stderr(), EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(io::stderr());
     let mut terminal = Terminal::new(backend)?;
 
@@ -1592,8 +1822,10 @@ fn run() -> Result<ExitCode, io::Error> {
         };
 
         if has_event {
-            if let Event::Key(key) = event::read()? {
-                app.handle_key_event(key);
+            match event::read()? {
+                Event::Key(key) => app.handle_key_event(key),
+                Event::Mouse(mouse) => app.handle_mouse_event(mouse),
+                _ => {}
             }
             terminal.draw(|f| ui(f, &mut app))?;
         }
@@ -1641,7 +1873,10 @@ fn ui(f: &mut Frame, app: &mut App) {
     let editor_area = main_chunks[0];
     let status_area = main_chunks[1];
 
-    if app.search.active {
+    // The rect the textarea widget itself is rendered into (its border is drawn
+    // inside this rect; the inner content area is stored in `app.content_rect`
+    // for mouse coordinate mapping).
+    let editor_widget_area = if app.search.active {
         // When search is active, split the editor area to show search bar
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1653,14 +1888,26 @@ fn ui(f: &mut Frame, app: &mut App) {
 
         // Render the search bar
         render_search_bar(f, app, chunks[1]);
+        chunks[0]
     } else {
         // Render the textarea in the editor area
         f.render_widget(&app.textarea, editor_area);
-    }
+        editor_area
+    };
+
+    // Record the inner content geometry and resync the mirrored scroll offset so
+    // mouse events map against what is actually on screen.
+    app.content_rect = Rect::new(
+        editor_widget_area.x.saturating_add(1),
+        editor_widget_area.y.saturating_add(1),
+        editor_widget_area.width.saturating_sub(2),
+        editor_widget_area.height.saturating_sub(2),
+    );
+    app.refresh_scroll(app.content_rect.height, app.content_rect.width);
 
     // Render extra cursors if in multi-cursor mode
     if app.multi_cursor.active {
-        render_extra_cursors(f, app, editor_area);
+        render_extra_cursors(f, app);
     }
 
     // Render status bar with instructions
@@ -1680,54 +1927,42 @@ fn ui(f: &mut Frame, app: &mut App) {
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let instructions = if app.multi_cursor.active {
         format!(
-            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓: Add cursor",
+            "Multi-cursor: {} cursors | Esc: Exit multi-cursor | Alt+Shift+↑↓ / Alt+Click: Add cursor",
             app.multi_cursor.extra_cursors.len() + 1
         )
     } else {
-        "Alt+Enter: Exit and Pipe Output | Esc: Menu | Ctrl+F: Search | Ctrl+H: Help".to_string()
+        "Alt+Enter: Exit and Pipe Output | Esc: Menu | Ctrl+F: Search | Ctrl+H: Help | Alt+N: Numbers"
+            .to_string()
     };
     let status = Paragraph::new(instructions.as_str())
         .style(Style::default().fg(Color::White).bg(Color::DarkGray));
     f.render_widget(status, area);
 }
 
-fn render_extra_cursors(f: &mut Frame, app: &App, editor_area: Rect) {
-    // The textarea has a border, so we need to offset by 1
-    let content_x = editor_area.x + 1;
-    let content_y = editor_area.y + 1;
-    let content_width = editor_area.width.saturating_sub(2);
-    let content_height = editor_area.height.saturating_sub(2);
-
-    // Get the viewport offset (scroll position) from textarea
-    // tui_textarea doesn't expose scroll position directly, so we estimate based on cursor
-    let (primary_row, _) = app.textarea.cursor();
-    let visible_lines = content_height as usize;
-
-    // Estimate scroll offset - cursor should be visible
-    let scroll_offset = if primary_row >= visible_lines {
-        primary_row - visible_lines + 1
+fn render_extra_cursors(f: &mut Frame, app: &App) {
+    // The textarea's content area (inside its border) and its viewport scroll
+    // offset are tracked on `App` (see `ui`); use them to place cursor markers
+    // exactly where the corresponding cells are rendered.
+    let content = app.content_rect;
+    let (top_row, top_col) = app.scroll_top;
+    let gutter = if app.show_line_numbers {
+        line_number_gutter_width(app.textarea.lines().len())
     } else {
         0
     };
 
     for (row, col) in &app.multi_cursor.extra_cursors {
-        // Check if this cursor is visible
-        if *row < scroll_offset || *row >= scroll_offset + visible_lines {
+        let screen_row = content.y as i64 + (*row as i64 - i64::from(top_row));
+        let screen_col = content.x as i64 + (*col as i64 + gutter as i64 - i64::from(top_col));
+
+        if screen_row < i64::from(content.y)
+            || screen_row >= i64::from(content.y.saturating_add(content.height))
+            || screen_col < i64::from(content.x)
+            || screen_col >= i64::from(content.x.saturating_add(content.width))
+        {
             continue;
         }
 
-        let screen_row = (*row - scroll_offset) as u16;
-        let screen_col = *col as u16;
-
-        // Check bounds
-        if screen_col >= content_width {
-            continue;
-        }
-
-        let cursor_x = content_x + screen_col;
-        let cursor_y = content_y + screen_row;
-
-        // Render a cursor indicator (we'll use a highlighted character or block)
         // Get the character at this position, or space if beyond line end
         let lines = app.textarea.lines();
         let ch = lines
@@ -1738,7 +1973,7 @@ fn render_extra_cursors(f: &mut Frame, app: &App, editor_area: Rect) {
         let cursor_char = Paragraph::new(ch.to_string())
             .style(Style::default().bg(Color::LightYellow).fg(Color::Black));
 
-        let cursor_area = Rect::new(cursor_x, cursor_y, 1, 1);
+        let cursor_area = Rect::new(screen_col as u16, screen_row as u16, 1, 1);
         f.render_widget(cursor_char, cursor_area);
     }
 }
@@ -2027,5 +2262,102 @@ mod tests {
         let app = App::new("hello".to_string(), false, None);
         let err = write_stdout(&mut BrokenPipeWriter, &app, &args(false)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn line_number_gutter_width_matches_widget() {
+        // tui-textarea renders digits(line_count) + 2 cells of gutter.
+        assert_eq!(line_number_gutter_width(1), 3);
+        assert_eq!(line_number_gutter_width(9), 3);
+        assert_eq!(line_number_gutter_width(10), 4);
+        assert_eq!(line_number_gutter_width(999), 5);
+    }
+
+    #[test]
+    fn next_scroll_top_keeps_cursor_visible() {
+        // Cursor below the viewport: scroll down so it is the last visible row.
+        assert_eq!(next_scroll_top(0, 8, 5), 4);
+        // Cursor visible: keep the previous offset.
+        assert_eq!(next_scroll_top(0, 4, 5), 0);
+        // Cursor above the viewport: scroll up to expose it.
+        assert_eq!(next_scroll_top(4, 2, 5), 2);
+        // Already at the top: no scrolling below row 0.
+        assert_eq!(next_scroll_top(0, 0, 5), 0);
+    }
+
+    #[test]
+    fn screen_to_buffer_maps_content_coordinates() {
+        let content = Rect::new(2, 1, 20, 10);
+        let gutter = 3;
+
+        // Top-left of the content area, scrolled to row 3: buffer row 3,
+        // column 0 (the click lands on the gutter).
+        assert_eq!(
+            screen_to_buffer(2, 1, content, (3, 0), gutter, 100),
+            Some((3, 0))
+        );
+        // One cell to the right of the gutter: buffer column 1.
+        assert_eq!(
+            screen_to_buffer(6, 1, content, (3, 0), gutter, 100),
+            Some((3, 1))
+        );
+        // Horizontal scroll shifts the mapping left by top_col.
+        assert_eq!(
+            screen_to_buffer(5, 1, content, (3, 2), gutter, 100),
+            Some((3, 2))
+        );
+        // Rows beyond the last line are clamped to it.
+        assert_eq!(
+            screen_to_buffer(6, 5, content, (0, 0), gutter, 3),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn screen_to_buffer_rejects_outside_content() {
+        let content = Rect::new(2, 1, 20, 10);
+        // Left of the content area.
+        assert_eq!(screen_to_buffer(1, 1, content, (0, 0), 3, 100), None);
+        // Below the content area (status bar / dialog region).
+        assert_eq!(screen_to_buffer(5, 12, content, (0, 0), 3, 100), None);
+    }
+
+    #[test]
+    fn toggle_line_numbers_flips_gutter_state() {
+        let mut app = App::new("a\nb".to_string(), false, None);
+        assert!(app.textarea.line_number_style().is_none());
+        app.toggle_line_numbers();
+        assert!(app.show_line_numbers);
+        assert!(app.textarea.line_number_style().is_some());
+        app.toggle_line_numbers();
+        assert!(!app.show_line_numbers);
+        assert!(app.textarea.line_number_style().is_none());
+    }
+
+    #[test]
+    fn add_cursor_at_enters_multi_cursor_and_dedupes() {
+        let mut app = App::new("abc\ndef\nghi".to_string(), false, None);
+        assert!(!app.multi_cursor.active);
+
+        app.add_cursor_at(1, 1);
+        assert!(app.multi_cursor.active);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+
+        // Adding the same position again is a no-op.
+        app.add_cursor_at(1, 1);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+
+        // Adding the primary cursor position is a no-op.
+        let primary = app.textarea.cursor();
+        app.add_cursor_at(primary.0, primary.1);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+
+        // Adding a position beyond the document is ignored.
+        app.add_cursor_at(10, 0);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1)]);
+
+        // Columns are clamped to the line length.
+        app.add_cursor_at(2, 99);
+        assert_eq!(app.multi_cursor.extra_cursors, vec![(1, 1), (2, 3)]);
     }
 }
