@@ -951,6 +951,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "regex",
+ "signal-hook",
  "tui-textarea",
 ]
 
