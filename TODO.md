@@ -14,8 +14,9 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` backlog
 - [~] **Multiple cursors**
       - Basic column-aligned (rectangular-ish) multi-cursor is implemented via
         `Alt+Shift+Up/Down`; edits apply to all cursors.
-      - Remaining: truly *arbitrary* placement (independent columns per cursor,
-        e.g. mouse click to add a cursor).
+      - Arbitrary placement (independent columns per cursor) is available via
+        `Alt+Click` (mouse). Remaining: rectangular (column-block) selection
+        via keyboard/mouse.
 - [~] **Clipboard output (`--clipboard`)**
       - The flag and an `arboard` backend exist, but the selection is not
         persisted on Linux once the process exits; requires spawning a
@@ -60,9 +61,10 @@ Mark items `[x]` as they are implemented.
   - [ ] Add a replacements field below the search field when replacement mode is active.
   - [ ] Preview the replacements when focus is on the replacements field.
 - [ ] **Case-insensitive search toggle** — e.g. `Alt+C` in search mode.
-- [ ] **Mouse support** — click to place cursor / select; also the natural path
-      to arbitrary cursors (see backlog). Does `Alt` or `Ctrl` combined with click make more sense for enabling multiple selections. The other should enable rectangular selection (though maybe this should only happen if `Shift` is held as well.).
-- [ ] **Line numbers toggle**: need to decide on a keybinding.
+- [x] **Mouse support** — click to place cursor / drag to select; `Alt+Click`
+      adds an arbitrary cursor (the natural path to arbitrary cursors).
+      Deferred: rectangular selection via mouse (see design notes).
+- [x] **Line numbers toggle** — `Alt+N` toggles the gutter.
 
 ### C. CLI completeness
 

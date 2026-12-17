@@ -44,6 +44,14 @@ keyboard `Ctrl+C` inside the editor is handled as an abort (exit `1`).
 - `Ctrl+G` - Jump to next search match
 - `Ctrl+Shift+G` - Jump to previous search match
 - `Ctrl+J` - Join current line with the next line
+- `Alt+N` - Toggle line numbers
+
+### Mouse
+- Left click - Move the cursor to the clicked position
+- Drag with left button - Select text between the press point and the pointer
+- `Alt` + left click - Add an arbitrary cursor at the clicked position (multi-cursor mode)
+- Mouse gestures are only active while the editor is focused (not while the
+  dialog, help, or search overlays are open)
 
 ### Search Mode
 - Type to search (matches are highlighted in yellow)
